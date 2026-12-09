@@ -44,6 +44,8 @@ static DWORD WINAPI Worker(LPVOID) {
         if (n == 1500) ModelWarmup();    // ~12 s after start: the engine's classes are all registered
         if (n % 30 == 0) NoRageTick();   // both modes; does nothing when NoRageArts=0 or online
         TagTick();                       // tag key needs fast polling
+        NetTick();
+        NetplayTick();
         Sleep(8);
     }
 }
@@ -62,6 +64,12 @@ BOOL WINAPI DllMain(HMODULE mod, DWORD reason, LPVOID) {
         if (g_cfg.mode == Mode::Tag)
             Log("frame: battle frame hook %s", ue::InstallFrameHook(TagFrame) ? "installed (tag logic on the game thread)" :
                                                                                "NOT installed (unexpected code): worker-thread fallback");
+        if (g_cfg.mode == Mode::Tag)                       // 12-08: the tag logic inside the frame (rollback safe)
+            Log("frame: in-frame step hook %s", ue::InstallSimHook() ? "installed (tag logic before the frame's state save)" :
+                                                                       "NOT installed: tag logic after the frame");
+        if (g_cfg.stepProbe || g_cfg.onlineTest) ProbeInstall();   // 12-08: online test counts the step calls too
+        NetInstall();
+        NetplayInstall();
         HANDLE t = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
         if (t) CloseHandle(t);
     }

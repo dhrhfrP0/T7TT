@@ -56,8 +56,8 @@ bool PatchJump(uintptr_t at, void* target, size_t room) {
 
 volatile uintptr_t g_selPtr[2] = {0, 0};   // per-side select struct seen by the setters (+0x10 = cursor)
 
-// T7Hook's mapping for the two setters: the int at +8 tells the side (1 = P1, 0 = P2).
-int SideFromFlag(int flag) { return flag == 1 ? 0 : flag == 0 ? 1 : -1; }
+// T7Hook's mapping for the two setters: the int at +8 tells the side (1 = P1, 0 = P2; 12-09: 2 = P2 in Versus)
+int SideFromFlag(int flag) { return flag == 1 ? 0 : flag == 0 || flag == 2 ? 1 : -1; }
 
 void Trace(const char* who, int side, int flag, int id) {
     if (g_logCalls < 80) {
@@ -67,7 +67,9 @@ void Trace(const char* who, int side, int flag, int id) {
     }
 }
 
-bool Active(int side) { return side >= 0 && side <= 1 && g_sel.armed[side] && !GameIsOnline() && g_cfg.mode == Mode::Tag; }
+// 12-09: the pick flow runs offline and in T7TT netplay (never in the game's own online)
+bool FlowAllowed() { return g_cfg.mode == Mode::Tag && (!GameIsOnline() || NetplayPaired()); }
+bool Active(int side) { return side >= 0 && side <= 1 && g_sel.armed[side] && FlowAllowed(); }
 
 // setA runs at each confirm (Enter) and once more at the final commit (11-21: not on cursor moves). Never rewritten.
 void HkSetCharA(uint8_t* p, int id) {
@@ -87,7 +89,12 @@ void HkSetCharB(uint8_t* p, int id) {
     int flag = *(int*)(p + 8), side = SideFromFlag(flag);
     Trace("setB", side, flag, id);
     g_sel.done = true;
-    if (Active(side)) {
+    int np = side >= 0 ? NetplayCommitMain(side) : -1;        // 12-09 netplay: both PCs load the same two picks
+    if (np >= 0) {
+        id = np;
+        *(int*)(p + 0x10) = id;
+        *(int*)(p + 0xC0A4) = id;
+    } else if (Active(side)) {
         if (g_sel.partnerId[side] < 0 && id >= 0 && id <= 60) g_sel.partnerId[side] = id;
         id = g_sel.firstId[side];
         *(int*)(p + 0x10) = id;
@@ -99,7 +106,9 @@ void HkSetCharB(uint8_t* p, int id) {
 void HkCharInfoSetID(uint8_t* ci, int id) {
     int side = (uintptr_t)ci == PlayerFromList(0) ? 0 : (uintptr_t)ci == PlayerFromList(1) ? 1 : -1;
     Trace("charInfo", side, -1, id);
-    if (Active(side) && id >= 0 && id <= 60) id = g_sel.firstId[side];
+    int np = side >= 0 ? NetplayCommitMain(side) : -1;
+    if (np >= 0 && id >= 0 && id <= 60) id = np;
+    else if (Active(side) && id >= 0 && id <= 60) id = g_sel.firstId[side];
     uint8_t* a = *(uint8_t**)(ci + 0x1560);
     *(int*)(ci + 0xDC) = id;
     if (a) *(int*)(a + 0xDC) = id;
@@ -163,6 +172,7 @@ int g_lastCnt = -1;
 volatile int g_hover[2] = {255, 255};
 volatile bool g_active = false;            // select screen takes input (counter moving, a cursor exists)
 bool g_live = false;                       // a select session is running
+bool g_vs = false;                         // 12-09 Versus: both cursors from the start, a controller per side (START)
 
 uintptr_t SelObj() { uintptr_t o = 0; Rd(GameBase() + 0x34D65C0, o); return o; }
 
@@ -242,7 +252,7 @@ bool OnKey(int vk) {
         if (list && (esc || IsDir(vk))) return false;          // the game's slot list: move / close it
         if (list && vk != VK_RETURN) return false;             // its other buttons (pages ...) too
         if (!list && CostumeKey(vk)) return false;             // opens the slot list for the main's costume
-        if (!list && vk == 'O') return BossToggle(s);
+        if (kBosses && !list && vk == 'O') return BossToggle(s);
         if (esc) { ToMode(s); Log("select: P%d back to TAG/SOLO", s + 1); return true; }
         if (Confirmish(vk)) {
             // the cursor's cell: column +0x4B0, row +0x4B4 (P2 +0x440). Row 1 = top = locked characters here (row 2
@@ -276,7 +286,7 @@ bool OnKey(int vk) {
     }
     case PH_PARTNER:
         if (esc && ListOpen(s)) return false;                  // closes the slot list, keeps the main pick
-        if (vk == 'O' && !ListOpen(s)) return BossToggle(s);
+        if (kBosses && vk == 'O' && !ListOpen(s)) return BossToggle(s);
         if (vk == VK_RETURN) {                                 // the game's confirm: the partner's costume choice
             int id = 255;
             uintptr_t o = SelObj();
@@ -295,8 +305,14 @@ bool OnKey(int vk) {
         }
         return false;                                      // Enter: the game's confirm -> setA -> DONE
     case PH_SOLO:
-        if (vk == 'O' && !ListOpen(s)) return BossToggle(s);
+        if (kBosses && vk == 'O' && !ListOpen(s)) return BossToggle(s);
         if (esc) { ToMode(s); Log("select: P%d back to TAG/SOLO", s + 1); return true; }
+        return false;
+    case PH_DONE:                                          // 12-09 netplay: Esc = the game takes this confirm back
+        if (esc && NetplayPaired()) {
+            g_sel.phase[s] = g_sel.armed[s] ? PH_PARTNER : PH_SOLO; g_sel.partnerId[s] = -1; g_sel.pickedId[s] = -1;
+            Log("select: P%d pick taken back (Esc)", s + 1);
+        }
         return false;
     }
     return false;
@@ -306,6 +322,7 @@ bool OnKey(int vk) {
 // side whose turn it is (P1 until P1 is done, then P2 when its cursor exists), -1 if none
 int PickSide() {
     if (!g_live) return -1;
+    if (NetplayPaired()) return 0;                    // 12-09 netplay: this PC's P1 cursor only (P2 = the friend's pick)
     if (g_sel.phase[0] != PH_DONE) return 0;
     if (g_sel.phase[1] != PH_NONE && g_sel.phase[1] != PH_DONE) return 1;
     return -1;
@@ -313,9 +330,11 @@ int PickSide() {
 
 bool PickFilterKey(int vk) {
     if (vk <= 0 || vk > 255) return false;
+    if (NetplayBlockInput()) return true;              // 12-09 netplay stage / after-match menu: the mod presses
     uint8_t h = g_held[vk];
     if (h) return h == 1;
-    if (!g_active || g_cfg.mode != Mode::Tag || GameIsOnline()) return false;
+    if (!g_active || !FlowAllowed()) return false;
+    if (g_vs && PickSide() != 0) return false;         // 12-09 Versus: the keyboard is P1's controller, never P2's
     AcquireSRWLockExclusive(&g_lk);
     h = g_held[vk];
     if (!h) { h = OnKey(vk) ? 1 : 2; g_held[vk] = h; }
@@ -325,7 +344,7 @@ bool PickFilterKey(int vk) {
 
 // one new controller press (pad.cpp keeps the held / released state itself)
 bool PickPadKey(int vk) {
-    if (!g_active || g_cfg.mode != Mode::Tag || GameIsOnline()) return false;
+    if (!g_active || !FlowAllowed()) return false;
     AcquireSRWLockExclusive(&g_lk);
     bool hide = OnKey(vk);
     ReleaseSRWLockExclusive(&g_lk);
@@ -337,6 +356,7 @@ void PickConfirmed(int s, int id) {
     if (!g_live || s < 0 || s > 1) return;
     AcquireSRWLockExclusive(&g_lk);
     int ph = g_sel.phase[s];
+    if (ph != PH_DONE) g_sel.pickedId[s] = id;
     if (ph == PH_PARTNER) {
         g_sel.partnerId[s] = id; g_sel.phase[s] = PH_DONE;
         Log("select: P%d PARTNER = %d (%s)%s", s + 1, id, CharName(id) ? CharName(id) : "?",
@@ -356,7 +376,7 @@ void SelectReset() {
     for (int s = 0; s < 2; ++s) {
         g_sel.phase[s] = PH_NONE; g_sel.armed[s] = false; g_sel.firstId[s] = -1; g_sel.partnerId[s] = -1;
         g_sel.mainSlot[s] = -1; g_sel.partnerSlot[s] = -1; g_sel.slotDone[s] = false; CostumeClear(s);
-        g_sel.mainBoss[s] = -1; g_sel.partnerBoss[s] = false; g_sel.bossHover[s] = -1;
+        g_sel.mainBoss[s] = -1; g_sel.partnerBoss[s] = false; g_sel.bossHover[s] = -1; g_sel.pickedId[s] = -1;
     }
     g_sel.done = false;
 }
@@ -384,11 +404,13 @@ void SelectTick2() {
         SelectReset();
         g_sel.phase[0] = PH_MODE;
         g_live = true;
-        Log("select: select screen open (P1 %s by default)", g_sel.tagMode[0] ? "TAG" : "SOLO");
+        g_vs = h2 != 255;                                  // practice: P2's cursor only after P1's confirm
+        Log("select: select screen open (P1 %s by default%s%s)", g_sel.tagMode[0] ? "TAG" : "SOLO", g_vs ? ", Versus" : "",
+            NetplayPaired() ? ", netplay" : "");
     }
     if (g_live) {
         // practice: P2's cursor appears after P1's confirm / disappears when Esc takes it back
-        if (g_sel.phase[0] == PH_DONE && h2 != 255 && g_sel.phase[1] == PH_NONE) {
+        if (g_sel.phase[0] == PH_DONE && h2 != 255 && g_sel.phase[1] == PH_NONE && !NetplayPaired()) {
             g_sel.phase[1] = PH_MODE; g_sel.armed[1] = false; g_sel.firstId[1] = -1; g_sel.partnerId[1] = -1;
             Log("select: P2's turn");
         }
@@ -400,10 +422,21 @@ void SelectTick2() {
             Log("select: P1's confirm taken back by the game -> P1 %s again", g_sel.armed[0] ? "picks the partner" : "picks");
         }
     }
-    g_active = g_live && running && g_cfg.mode == Mode::Tag && !GameIsOnline() && GameWindowInFront();
+    // 12-09 Versus: until both players pressed START every key is the game's (B / pad START claims a side)
+    g_active = g_live && running && FlowAllowed() && GameWindowInFront() && !(g_vs && SelectClaimed() < 2);
     g_sel.active = g_active;
     ReleaseSRWLockExclusive(&g_lk);
 }
+
+// VS join step (measured 12-09): while the "press START" prompts are up, +4 = 1 (P1's prompt) / 2 and +8 = players in
+// (0 / 1 / 2); once both are in (and when the screen comes back after a match) the same bytes hold a pointer.
+int SelectClaimed() {
+    uintptr_t o = SelObj(); int step = 0, c = -1;
+    if (!o || !g_sel.open) return -1;
+    Rd(o + 4, step); Rd(o + 8, c);
+    return (step == 1 || step == 2) && c >= 0 && c <= 2 ? c : 2;
+}
+bool SelectVs() { return g_live && g_vs; }
 
 int SelectHover(int side) { return side >= 0 && side < 2 ? g_hover[side] : 255; }
 

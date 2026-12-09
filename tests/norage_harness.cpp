@@ -12,6 +12,7 @@ static uintptr_t g_player = 0;
 void Log(const char* fmt, ...) { va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap); printf("\n"); }
 uintptr_t GameBase() { return 0; }
 bool GameIsOnline() { return false; }
+bool NetTagReady() { return false; }
 uintptr_t GamePlayer(int side) { return side == 0 ? g_player : 0; }
 bool SafeRead(uintptr_t a, void* o, size_t n) { __try { memcpy(o, (void*)a, n); return true; } __except (1) { return false; } }
 bool SafeWrite(uintptr_t a, const void* i, size_t n) { __try { memcpy((void*)a, i, n); return true; } __except (1) { return false; } }

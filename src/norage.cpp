@@ -106,7 +106,7 @@ int PatchMoveset(uintptr_t info) {
         // game's Rage Art entry (those are 2-button presses) - it stays
         uint64_t cmd = 0; Rd(c, cmd);
         uint32_t btn = (uint32_t)(cmd >> 32) & 0xF;
-        if ((cmd >> 32) && ((btn & 1) + (btn >> 1 & 1) + (btn >> 2 & 1) + (btn >> 3 & 1)) >= 3) return false;
+        if (kBosses && (cmd >> 32) && ((btn & 1) + (btn >> 1 & 1) + (btn >> 2 & 1) + (btn >> 3 & 1)) >= 3) return false;
         uint16_t mid = 0; Rd(c + 0x24, mid);
         int64_t t = resolve(mid);
         return t >= 0 && isRA[(size_t)t];
@@ -153,8 +153,11 @@ int PatchMoveset(uintptr_t info) {
 }  // namespace
 
 // Patch one moveset right away (tag partners are installed before they are ever slotted on a player).
+// 12-08 online tag: both players have T7TT and the Rage Art button is the tag -> Rage Arts go for both fighters
+static bool Wanted() { return GameIsOnline() ? NetTagReady() : g_cfg.noRageArts; }
+
 void NoRagePatchMoveset(uintptr_t info) {
-    if (!g_cfg.noRageArts || GameIsOnline()) return;
+    if (!Wanted()) return;
     int n = PatchMoveset(info);
     Log("norage: partner moveset %p: %d rage art entries blocked", (void*)info, n);
 }
@@ -177,7 +180,7 @@ void NoRageTick() {
         Log("norage: online=%d", online);
         g_wasOnline = online;
     }
-    if (online || !g_cfg.noRageArts) {                 // online: never desync the opponent
+    if (!Wanted()) {                                   // online without the T7TT link: never desync the opponent
         if (!g_patched.empty()) NoRageRestoreAll();
         return;
     }

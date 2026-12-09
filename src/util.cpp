@@ -59,9 +59,24 @@ void ConfigLoad(HMODULE self) {
     g_cfg.tagKey = KeyFromName(buf, VK_SPACE);
     GetPrivateProfileStringW(L"Tag", L"PadTag", L"LB", buf, 64, ini.c_str());
     { char pn[64]; WideCharToMultiByte(CP_UTF8, 0, buf, -1, pn, 64, nullptr, nullptr); PadConfig(pn); }
-    g_cfg.padTest = ReadInt(ini, L"Debug", L"PadTest", 0) != 0;
+    g_cfg.padTest = ReadInt(ini, L"Debug", L"PadTest", 0);
+    g_cfg.stepProbe = ReadInt(ini, L"Debug", L"StepProbe", 0) != 0;
+    g_cfg.onlineTest = ReadInt(ini, L"Online", L"Test", 0) != 0;
+    g_cfg.onlineTag = ReadInt(ini, L"Online", L"Tag", 0) != 0;
+    g_cfg.onlinePartner = ReadInt(ini, L"Online", L"Partner", -1);
+    g_cfg.onlinePartnerBoss = kBosses && ReadInt(ini, L"Online", L"PartnerBoss", 0) != 0;
+    GetPrivateProfileStringW(L"Online", L"RaKey", L"O", buf, 64, ini.c_str());
+    g_cfg.onlineRaKey = KeyFromName(buf, 'O');
+    g_cfg.onlineLook = ReadInt(ini, L"Online", L"Look", 0) != 0;
+    g_cfg.netplay = ReadInt(ini, L"Netplay", L"On", 0) != 0;
+    GetPrivateProfileStringW(L"Netplay", L"Role", L"Auto", buf, 64, ini.c_str());
+    g_cfg.netplayRole = !_wcsicmp(buf, L"Guest") ? 1 : !_wcsicmp(buf, L"Host") ? 0 : 2;   // 12-09: Auto = 2
+    g_cfg.netplayDelay = ReadInt(ini, L"Netplay", L"Delay", 3);
+    g_cfg.netplayTest = ReadInt(ini, L"Netplay", L"Test", 0);
     GetPrivateProfileStringW(L"Tag", L"P2TagKey", L"P", buf, 64, ini.c_str());
     g_cfg.p2TagKey = KeyFromName(buf, 'P');
+    GetPrivateProfileStringW(L"Tag", L"TagInput", L"Key", buf, 64, ini.c_str());
+    g_cfg.tagGameInput = !_wcsicmp(buf, L"Game");
     GetPrivateProfileStringW(L"Tag", L"P2Tag", L"Auto", buf, 64, ini.c_str());
     g_cfg.p2Tag = !_wcsicmp(buf, L"Key") ? P2TagMode::Key : !_wcsicmp(buf, L"Off") ? P2TagMode::Off : P2TagMode::Auto;
     {
@@ -105,7 +120,17 @@ void ConfigLoad(HMODULE self) {
     g_cfg.rawTagButtonFrames = (std::max)(1, (std::min)(300, ReadInt(ini, L"Tag", L"RawTagButtonFrames", 45)));
     g_cfg.crashHealthPct = (std::max)(0, (std::min)(100, ReadInt(ini, L"Tag", L"CrashHealthPct", 40)));
     g_cfg.doll = ReadInt(ini, L"Tag", L"Doll", 1) != 0;
+    { wchar_t v[40]{}; GetPrivateProfileStringW(L"Tag", L"RawEntryMove", L"Co_ChgInStd_7CS", v, 40, ini.c_str());
+      for (int i = 0; i < 39; ++i) g_cfg.rawEntryMove[i] = (char)v[i]; }
+    g_cfg.rawEntryBack = ReadInt(ini, L"Tag", L"RawEntryBack", 1330);
+    { wchar_t v[40]{}; GetPrivateProfileStringW(L"Tag", L"RawExitMove", L"sRUN__01F", v, 40, ini.c_str());
+      for (int i = 0; i < 39; ++i) g_cfg.rawExitMove[i] = (char)v[i]; }
+    g_cfg.rawExitFrames = ReadInt(ini, L"Tag", L"RawExitFrames", 24);
+    g_cfg.rawExitSpeed = ReadInt(ini, L"Tag", L"RawExitSpeed", 0);
     g_cfg.dollMinFrames = (std::max)(0, (std::min)(300, ReadInt(ini, L"Tag", L"DollMinFrames", 10)));
+    g_cfg.dollHits = ReadInt(ini, L"Tag", L"DollHits", 1) != 0;   // 12-09: the doll's attack hits (TTT2 overlap), offline
+    g_cfg.dollHitsAny = ReadInt(ini, L"Tag", L"DollHitsAny", 0) != 0;   // research: also vs a standing opponent
+    g_cfg.rawExitTurn = ReadInt(ini, L"Tag", L"RawExitTurn", 1) != 0;
     g_cfg.dollMaxFrames = (std::max)(g_cfg.dollMinFrames, (std::min)(600, ReadInt(ini, L"Tag", L"DollMaxFrames", 90)));
     auto frac = [&](const wchar_t* key, double def) {
         wchar_t v[32]{}; GetPrivateProfileStringW(L"HUD", key, L"", v, 32, ini.c_str());
@@ -134,6 +159,9 @@ void ConfigLoad(HMODULE self) {
         char a[128]{}; WideCharToMultiByte(CP_ACP, 0, v, -1, a, 127, nullptr, nullptr);
         g_cfg.wallTest = a;
     }
+    Log("config: tagInput=%s", g_cfg.tagGameInput ? "Game (Rage Art button)" : "Key");
+    Log("config: online test=%d tag=%d partner=%d boss=%d raKey=0x%02X", g_cfg.onlineTest, g_cfg.onlineTag, g_cfg.onlinePartner,
+        g_cfg.onlinePartnerBoss, g_cfg.onlineRaKey);
     Log("config: mode=%s focusFix=%d noRageArts=%d tagKey=0x%02X p2Tag=%d p2Key=0x%02X tagIn=%s "
         "model=%d maxHealth=%d red=%d%% recover=%.1f/s overlay=%d wallScrew=%d buffer=%dms window=%dms assault=[%s]",
         g_cfg.mode == Mode::Tag ? "Tag" : "Solo", g_cfg.focusFix, g_cfg.noRageArts, g_cfg.tagKey,

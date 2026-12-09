@@ -34,7 +34,7 @@ int SideOf(DWORD user) {
 
 // test rig only ([Debug] PadTest=1): a shared word of buttons stands in for controller 0
 bool TestState(DWORD user, XINPUT_STATE* st) {
-    if (!g_cfg.padTest || user != 0) return false;
+    if (!g_cfg.padTest || user != (DWORD)(g_cfg.padTest - 1)) return false;   // PadTest=N: slot N-1
     static volatile DWORD* mem = nullptr;
     if (!mem) {
         HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 64, L"T7TTPadTest");
@@ -70,8 +70,32 @@ void PadSynthPress(int side, int vk) {
     g_pad[side].synth = 4;
 }
 
+// 12-09 N2 virtual second controller. Versus asks each player for "the START of the controller you use" and the
+// keyboard can only be P1, so one PC with one keyboard / pad never gets a P2. While netplay is on, XInput slot 3 reports
+// a connected pad that only the mod presses (P2's START, P2's confirm, the stage and the menu after a match).
+constexpr DWORD kVSlot = 3;
+volatile LONG g_vMask = 0;
+volatile ULONGLONG g_vDownAt = 0;                 // tap: held 80 ms, then released for 80 ms
+bool VPadOn() { return (g_cfg.netplay && !g_cfg.netplayTest) || g_cfg.netplayTest == 3; }   // Test=3 = rehearsal
+bool VPadSlot(DWORD user) { return user == kVSlot && VPadOn(); }
+bool VPadIdle() { return GetTickCount64() - g_vDownAt > 160; }
+void VPadTap(WORD mask) { g_vMask = mask; g_vDownAt = GetTickCount64(); }
+bool PadRealConnected() { for (int s = 0; s < 2; ++s) if (g_user[s] >= 0 && g_user[s] != (int)kVSlot) return true; return false; }
+
 DWORD PadPoll(DWORD user, XINPUT_STATE* st, DWORD r) {
     if (!st) return r;
+    if (VPadSlot(user) && r != ERROR_SUCCESS) {
+        static DWORD packet = 0;
+        WORD b = GetTickCount64() - g_vDownAt < 80 ? (WORD)g_vMask : 0;
+        XINPUT_STATE t{};
+        if (g_cfg.padTest == (int)kVSlot + 1 && TestState(user, &t)) b |= t.Gamepad.wButtons;   // test rig presses too
+        static WORD last = 0xFFFF;
+        if (b != last) { last = b; ++packet; }
+        memset(st, 0, sizeof *st);
+        st->dwPacketNumber = packet;
+        st->Gamepad.wButtons = b;
+        return ERROR_SUCCESS;
+    }
     if (TestState(user, st)) r = ERROR_SUCCESS;
     if (r != ERROR_SUCCESS) {
         for (int s = 0; s < 2; ++s) if (g_user[s] == (int)user) { g_user[s] = -1; g_pad[s] = Pad{}; g_tag[s] = 0; }
@@ -88,6 +112,8 @@ DWORD PadPoll(DWORD user, XINPUT_STATE* st, DWORD r) {
     WORD all = b | stick, down = all & ~p.now;
     p.now = all;
     p.hidden &= all;                                           // released: the game sees the next press again
+    NetplayPadSeen(down);
+    if (NetplayBlockInput()) { memset(&g, 0, sizeof g); return r; }   // netplay menus: the mod presses for both PCs
     if (g_cfg.mode != Mode::Tag || GameIsOnline()) { g_tag[s] = 0; return r; }
     if (TagInFight()) {
         bool t = (b & g_tagMask) != 0;

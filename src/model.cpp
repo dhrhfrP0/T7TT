@@ -82,6 +82,8 @@ struct SideModel {
     int dollDressed = -1, dollIdx = -1;
     std::vector<uintptr_t> dollExtras[2];      // per member: extra items (devil wings ...) added to the doll
     bool dollExtrasTried[2] = {};
+    uintptr_t aura[2] = {};                    // 12-09: aura item per member (the item manager keeps one per player)
+    bool effItemDone = false, linked = false;
 };
 SideModel g_m[2];
 // the doll actor still is that object (not collected with an unloaded level): same slot in the object table
@@ -404,6 +406,79 @@ void PrepareManagers(SideModel& m, int side, uintptr_t actor, int partnerId) {
             a ? ue::Name(a).c_str() : (cls ? "spawn failed" : "class not loaded"));
     }
     Log("model: P%d main managers: sound %s, effect %s", side + 1, ue::Name(m.snd[0]).c_str(), ue::Name(m.eff[0]).c_str());
+    // 12-09 (user: the avatar's laser, customize effects, voice). Measured live: the game's managers carry their
+    // CharacterManager (+ the effect manager its player numbers); ours were spawned bare (CharacterManager none).
+    if (!m.linked && m.snd[1] && m.eff[1]) {
+        auto copy = [](uintptr_t from, uintptr_t to, const char* prop, bool word) {
+            if (!from || !to) return false;
+            uintptr_t cf = 0, ct = 0; Rd(from + 0x10, cf); Rd(to + 0x10, ct);
+            int a = ue::PropOffset(cf, prop), b = ue::PropOffset(ct, prop);
+            if (a <= 0 || b <= 0) return false;
+            if (word) { uintptr_t v = 0; Rd(from + a, v); Wr(to + b, v); } else { int v = 0; Rd(from + a, v); Wr(to + b, v); }
+            return true;
+        };
+        bool ok = copy(m.snd[0], m.snd[1], "CharacterManager", true) & copy(m.eff[0], m.eff[1], "CharacterManager", true);
+        copy(m.eff[0], m.eff[1], "EmitterPlayerNumber", false); copy(m.eff[0], m.eff[1], "bonePlayerNumber", false);
+        m.linked = true;
+        // the partner's voice bank: Wwise holds only the banks the match loaded (main / opponent characters)
+        uintptr_t cs = 0; Rd(m.snd[1] + 0x10, cs);
+        int vb = ue::PropOffset(cs, "VoiceBank");
+        uintptr_t bank = 0; if (vb > 0) Rd(m.snd[1] + vb, bank);
+        static uintptr_t load = ue::Function("AkGameplayStatics", "LoadBank");
+        static uintptr_t cdo = ue::Find("AkGameplayStatics", "/Script/AkAudio", "Default__AkGameplayStatics");
+        bool loaded = false;
+        if (bank && load && cdo) {
+            static wchar_t buf[96];
+            MultiByteToWideChar(CP_UTF8, 0, ue::Name(bank).c_str(), -1, buf, 95);
+            struct FStr { wchar_t* data; int num, max; } str{buf, (int)wcslen(buf) + 1, (int)wcslen(buf) + 1};
+            int ob = ue::PropOffset(load, "Bank"), on = ue::PropOffset(load, "BankName");
+            uint8_t p[256]{};
+            if (ob >= 0 && on >= 0) { memcpy(p + ob, &bank, 8); memcpy(p + on, &str, sizeof(str)); loaded = ue::Call(cdo, load, p); }
+        }
+        Log("model: P%d partner managers linked %s, voice bank %s %s", side + 1, ok ? "ok" : "FAILED", ue::Name(bank).c_str(),
+            loaded ? "loaded" : "not loaded");
+    }
+    // the partner costume's effect item (True Devil Kazuya's laser, a customize effect): the game's EquipEffectItem puts
+    // its particles over the same effect ids of the given effect manager (the main's got them at load, ours had none)
+    uintptr_t eci = 0; if (m.set) Rd(m.set + 0x50, eci);           // CharacterItemSet.EffectItem
+    if (!m.effItemDone && eci && m.eff[1] && m.imc) {
+        static uintptr_t equip = ue::Function("ItemManagerComponent_C", "EquipEffectItem");
+        bool ok = false;
+        if (equip) {
+            std::vector<uint8_t> f(0x200, 0);
+            int oi = ue::PropOffset(equip, "EffectItem"), om = ue::PropOffset(equip, "EffectManager");
+            if (oi >= 0 && om >= 0) { memcpy(f.data() + oi, &eci, 8); memcpy(f.data() + om, &m.eff[1], 8); ok = ue::Call(m.imc, equip, f.data()); }
+        }
+        m.effItemDone = true;
+        Log("model: P%d partner effect item %s -> %s: %s", side + 1, ue::Name(eci).c_str(), ue::Name(m.eff[1]).c_str(), ok ? "equipped" : "FAILED");
+    }
+    if (m.set) Rd(m.set + 0x58, m.aura[1]);                         // CharacterItemSet.AuraItem
+}
+
+// 12-09 aura (story / customize aura items): one per player in the item manager (CurrentMinorEquip.AuraItem); its
+// emitters follow the player's bones, so the main's aura stayed on the partner and the partner had none. The game's
+// RemoveAura / InitAura with the member's item swap it.
+void SwapAura(SideModel& m, int side, int member) {
+    if (!m.imc) return;
+    static int minor = -1;
+    if (minor < 0) { uintptr_t c = 0; Rd(m.imc + 0x10, c); minor = c ? ue::PropOffset(c, "CurrentMinorEquip") : -2; }
+    if (minor <= 0) return;
+    uintptr_t cur = 0; Rd(m.imc + minor + 8, cur);                   // MinorEquipInfo.AuraItem
+    if (member == 1 && m.shown != 1) m.aura[0] = cur;                // the main's, as the game set it
+    uintptr_t want = m.aura[member];
+    if (want == cur) return;
+    static uintptr_t rem = ue::Function("ItemManagerComponent_C", "RemoveAura"), init = ue::Function("ItemManagerComponent_C", "InitAura");
+    if (!rem || !init) return;
+    std::vector<uint8_t> f(0x100, 0);
+    bool a = ue::Call(m.imc, rem, f.data());
+    Wr(m.imc + minor + 8, want);
+    bool b = true;
+    if (want) {
+        uint8_t one = 1; Wr(m.imc + minor + 0x10, one);              // bInitAuraItem
+        std::fill(f.begin(), f.end(), 0); f[0] = 1;                  // bReInitialize
+        b = ue::Call(m.imc, init, f.data());
+    }
+    Log("model: P%d aura %s -> %s (remove %d, init %d)", side + 1, ue::Name(cur).c_str(), ue::Name(want).c_str(), a, b);
 }
 
 uintptr_t ActorFor(uintptr_t cm, int side) {
@@ -605,6 +680,7 @@ void Show(int side, int member) {
     }
     // 11-22: spawning the partner's managers at match setup sometimes fails -> retry when the partner first shows
     if (member == 1 && (!m.snd[1] || !m.eff[1]) && m.actor) PrepareManagers(m, side, m.actor, m.ids[1]);
+    SwapAura(m, side, member);
     // voice and effects follow the character in control
     if (m.snd[member]) CallSetter(m.actor, "TekkenPlayer", "SetSoundManager", m.snd[member]);
     if (m.eff[member]) CallSetter(m.actor, "TekkenPlayer", "SetEffectManager", m.eff[member]);
@@ -1044,6 +1120,7 @@ void HudIconNow(int side, int charId) {
 
 void ModelHudIcon(int side, int charId) {
     if (!ue::HookReady() || side < 0 || side > 1) return;
+    if (GameIsOnline() && !g_cfg.modelSwap) return;     // 12-08 test 9: online looks off ([Online] Look)
     ue::RunOnGameThread([=] { HudIconNow(side, charId); });
 }
 bool ModelHudIconShows(int side, int charId) { return side >= 0 && side < 2 && charId >= 0 && g_iconOk[side] == charId; }

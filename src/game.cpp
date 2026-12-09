@@ -14,6 +14,7 @@ uintptr_t GameBase() {
 }
 
 bool GameIsOnline() {
+    if (NetplayPaired()) return true;    // N1: T7TT netplay = the online rules (both PCs decide the same way)
     uint64_t lobby = 0;
     if (!Rd(GameBase() + kSteamLobbyId, lobby)) return true;  // unknown -> be safe
     return lobby != 0;

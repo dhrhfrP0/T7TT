@@ -25,7 +25,11 @@ std::string ReadCStr(uintptr_t a, size_t max) { char b[128]{}; if (max > 127) ma
 static uint8_t g_selObjMem[0x1000];
 static uintptr_t g_selObjSlot = 0;                // the game's [base+0x34D65C0] (select-screen object)
 uintptr_t GameBase() { return (uintptr_t)&g_selObjSlot - 0x34D65C0; }
-bool GameIsOnline() { return false; }
+bool g_testOnline = false, g_testNetReady = false; int g_testLocal = 0; int g_testPartner[2] = {-1, -1};
+bool GameIsOnline() { return g_testOnline; }
+bool NetTagReady() { return g_testOnline && g_testNetReady; }
+int NetLocalSide() { return g_testLocal; }
+bool NetTeam(int side, int& partner, bool& boss) { if (!NetTagReady()) return false; partner = g_testPartner[side]; boss = false; return true; }
 uintptr_t GamePlayer(int s) { return (uintptr_t)P[s].data(); }
 HWND GameWindow() { return nullptr; }
 bool GameWindowInFront() { return true; }
@@ -51,6 +55,13 @@ void CostumeClear(int) {}
 int g_testLoads = 0;
 int CostumeLoads(int) { return g_testLoads; }
 void RecorderFrame(int, bool, bool) {}
+void ProbeFrame() {}
+void ProbeInstall() {}
+void ProbeMark(uint64_t, uint64_t) {}
+size_t SyncExtra(uint8_t*, size_t) { return 0; }
+bool NetplayPaired() { return false; }
+bool NetplayBlockInput() { return false; }
+int NetplayCommitMain(int) { return -1; }
 bool g_testPadTag = false; int g_testPadAtk = 0;
 bool PadTagDown(int) { return g_testPadTag; }
 int PadAttack(int) { return g_testPadAtk; }
@@ -60,8 +71,12 @@ uintptr_t DollSource() { return 0; }
 int DollSide() { return -1; }
 void DollTick() {}
 void DollEnd() {}
+void DollRunAway(float) {}
+void DollHitHook() {}
 bool DollActive() { return false; }
-namespace ue { bool FrameHookReady() { return false; } }
+bool g_testSimHook = false;
+namespace ue { bool FrameHookReady() { return false; } void FrameStats(long long& c, long long& f, long long& o) { c = f = o = 0; }
+               bool InstallSimHook() { return false; } bool SimHookReady() { return g_testSimHook; } }
 void InputSynthPress(int) {}
 
 #define CHECK(c, msg) do { if (c) printf("PASS %s\n", msg); else { printf("FAIL %s\n", msg); ++g_fail; } } while (0)
@@ -447,6 +462,113 @@ int main() {
     SetHp(0, 40); Tick(); SetHp(0, 100); Tick();
     TagOverlaySnapshot(ov);
     CHECK(ov[0].waitingPct == 100 && ov[0].activePct == 100, "refill to 100% heals the whole team");
+
+    // ---- 12-05 O2: game frame clock + rollback state ring (the frame-hook path, TagFrame)
+    {
+        uint32_t& gf = F<uint32_t>(0, Off::Frame);
+        gf = 1000;
+        Play(0, Alias(Ms(0), 0x8001)); Play(1, Alias(Ms(1), 0x8001)); Done(0);
+        for (int i = 0; i < 60; ++i) { ++gf; TagFrame(); }          // one second of game frames: cooldown over
+        TagOverlaySnapshot(ov); int before = ov[0].activeId; uintptr_t msBefore = Ms(0);
+        ++gf; g_press[0] = true; TagFrame();                        // tag on game frame 1061
+        TagOverlaySnapshot(ov);
+        CHECK(ov[0].activeId != before && Ms(0) != msBefore, "game clock: the tag fires on a game frame");
+        for (int i = 0; i < 3; ++i) { ++gf; TagFrame(); }
+        // online rollback: the game goes back to frame 1061 with its own fighter state (the old moveset) and the real
+        // input (no tag press on that frame)
+        gf = 1061; SetMoveset(0, msBefore); Play(0, Alias(msBefore, 0x8001)); TagFrame();
+        TagOverlaySnapshot(ov);
+        CHECK(ov[0].activeId == before && Ms(0) == msBefore, "rollback before the tag frame: the tag is undone");
+        for (int i = 0; i < 3; ++i) { ++gf; TagFrame(); }
+        TagOverlaySnapshot(ov);
+        CHECK(ov[0].activeId == before, "re-simulated frames without the press: no tag");
+        gf = 1066; g_press[0] = true; TagFrame();
+        TagOverlaySnapshot(ov);
+        CHECK(ov[0].activeId != before, "the real press later: the tag fires");
+        gf = 3; TagFrame();                                         // new round: the counter starts again
+        ++gf; TagFrame();
+        TagOverlaySnapshot(ov);
+        CHECK(ov[0].activeId != before, "new round jump: no restore, the state stays");
+    }
+    // ---- 12-08 O3: in-frame hook: the game re-runs the same frame (restored slot) -> same frame number again
+    {
+        g_testSimHook = true;
+        uint32_t& gf = F<uint32_t>(0, Off::Frame);
+        for (int i = 0; i < 120; ++i) { ++gf; TagFrame(); }         // cooldown over
+        TagOverlaySnapshot(ov); int before = ov[0].activeId; uintptr_t msBefore = Ms(0);
+        ++gf; g_press[0] = true; TagFrame();                        // tag on frame F
+        TagOverlaySnapshot(ov);
+        CHECK(ov[0].activeId != before, "in-frame: the tag fires on frame F");
+        // the game restores frame F-1 and runs F again with the corrected input (no press)
+        SetMoveset(0, msBefore); Play(0, Alias(msBefore, 0x8001)); TagFrame();
+        TagOverlaySnapshot(ov);
+        CHECK(ov[0].activeId == before && Ms(0) == msBefore, "in-frame: frame F run again without the press: tag undone");
+        ++gf; TagFrame(); ++gf; TagFrame();
+        TagOverlaySnapshot(ov);
+        CHECK(ov[0].activeId == before, "in-frame: the frames after it: still no tag");
+        ++gf; g_press[0] = true; TagFrame();                        // re-run with the press: tags again, once
+        TagOverlaySnapshot(ov); int after = ov[0].activeId;
+        CHECK(after != before, "in-frame: a frame run again WITH the press tags");
+        SetMoveset(0, msBefore); Play(0, Alias(msBefore, 0x8001));  // the game restores F-1 again
+        g_press[0] = true; TagFrame();                              // the same frame once more (same input): same result
+        TagOverlaySnapshot(ov);
+        CHECK(ov[0].activeId == after, "in-frame: the same frame twice with the same input = same state (no double tag)");
+        g_testSimHook = false;
+    }
+    // ---- 12-08 online tag: teams from the launchers, tag = each fighter's own game Rage Art button, standard rules
+    {
+        g_fight = false; Tick();
+        g_cfg.wallScrew = true; g_cfg.rawTagFrames = 77;          // this PC's own settings (must not count online)
+        g_testOnline = true; g_testNetReady = true; g_testSimHook = true; g_testLocal = 1; g_testPartner[0] = 2; g_testPartner[1] = 0;
+        g_tagInput = nullptr;                                      // the real input path (keyboard / game input)
+        uintptr_t a = LoadAsGame("hwo"), b = LoadAsGame("law");
+        SetMoveset(0, a); SetMoveset(1, b);
+        Play(0, Alias(a, 0x8001)); Play(1, Alias(b, 0x8001));
+        SetHp(0, 100); SetHp(1, 100);
+        g_fight = true;
+        uint32_t& gf = F<uint32_t>(0, Off::Frame);
+        gf = 5000;
+        for (int i = 0; i < 90; ++i) { ++gf; TagFrame(); }
+        TagOverlaySnapshot(ov);
+        CHECK(ov[0].show && ov[1].show, "online: both teams from the launchers (P1 Hwoarang+King, P2 Law+Paul)");
+        CHECK(!g_cfg.wallScrew && g_cfg.rawTagFrames == 60 && g_cfg.noRageArts, "online: standard rules (wall screw off, raw tag 60 f)");
+        uintptr_t p2before = Ms(1);
+        g_press[1] = true; ++gf; TagFrame(); g_press[1] = false;   // the P key: not an online tag
+        CHECK(Ms(1) == p2before, "online: the keyboard tag key does nothing by itself");
+        F<uint32_t>(1, Off::Buttons) = 0x2000; ++gf; TagFrame();    // P2's game Rage Art button (the other PC's player)
+        F<uint32_t>(1, Off::Buttons) = 0; ++gf; TagFrame();
+        CHECK(MsName(Ms(1)) == "[Paul]", "online: P2 tags with its game Rage Art button (P2Tag=Auto ignored)");
+        for (int i = 0; i < 90; ++i) { ++gf; TagFrame(); }
+        F<uint32_t>(0, Off::Buttons) = 0x2000; ++gf; TagFrame();
+        F<uint32_t>(0, Off::Buttons) = 0; ++gf; TagFrame();
+        CHECK(MsName(Ms(0)) == "[KING]", "online: P1 tags with its game Rage Art button");
+        g_testOnline = false; g_testNetReady = false; g_testSimHook = false; ++gf; TagFrame();
+        CHECK(g_cfg.wallScrew && g_cfg.rawTagFrames == 77, "offline again: this PC's settings are back");
+        g_cfg.wallScrew = false; g_cfg.rawTagFrames = 60; g_tagInput = Press;
+    }
+    // ---- 12-05 O2: TagInput=Game: tag and entry cut from the game's own input (+0x1A5C), no keyboard
+    {
+        g_cfg.tagGameInput = true; g_tagInput = nullptr;
+        uint32_t& gf = F<uint32_t>(0, Off::Frame); uint32_t& btn = F<uint32_t>(0, Off::Buttons);
+        btn = 0; gf = 50;
+        Play(0, Alias(Ms(0), 0x8001)); Done(0);
+        for (int i = 0; i < 60; ++i) { ++gf; TagFrame(); }
+        TagOverlaySnapshot(ov); int before = ov[0].activeId;
+        btn = 0x2000; ++gf; TagFrame();
+        TagOverlaySnapshot(ov); int after = ov[0].activeId;
+        CHECK(after != before, "game input: the Rage Art button tags");
+        ++gf; TagFrame(); TagOverlaySnapshot(ov);
+        CHECK(ov[0].activeId == after, "held Rage Art button: one tag only");
+        btn = 0;
+        uintptr_t raw = F<uintptr_t>(0, Off::NextMove);
+        CHECK(raw && ReadCStr(*(uintptr_t*)raw, 30) == "T7Tag_EntryRaw", "the partner comes in (T7Tag_EntryRaw)");
+        Play(0, raw); F<int32_t>(0, Off::MoveTimer) = 10;
+        btn = 0x400; ++gf; TagFrame(); btn = 0;               // right punch during the locked entry
+        F<int32_t>(0, Off::MoveTimer) = g_cfg.rawTagButtonFrames; ++gf; TagFrame();
+        CHECK(F<int32_t>(0, Off::MoveTimer) == 99999 && F<uintptr_t>(0, Off::NextMove) == Alias(Ms(0), 0x8001),
+              "game input: a button in the entry ends it (standing now, the press follows)");
+        g_cfg.tagGameInput = false; g_tagInput = Press;
+    }
     printf(g_fail ? "\n%d FAILED\n" : "\nALL PASSED\n", g_fail);
     return g_fail;
 }

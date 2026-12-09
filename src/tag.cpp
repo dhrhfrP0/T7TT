@@ -66,6 +66,7 @@ struct Side {
     int lastPct = 100;
     ULONGLONG cooldownUntil = 0, aiNextCheck = 0;
     bool keyWasDown = false;
+    bool raWasDown = false;                // TagInput=Game: Rage Art button held on the previous frame
     // assault
     bool assault = false;
     ULONGLONG assaultT0 = 0, neutralSince = 0, oppFreeSince = 0;
@@ -92,6 +93,8 @@ struct Side {
     std::string tagFrom;                   // move playing when the tag forced the new one
     ULONGLONG fixUntil = 0;                // hold-on-the-tag-spot window (entry move)
     bool fixHeld = false;
+    float runDir[2] = {0, 0};              // 12-09 run-in: unit vector from the tag spot toward the opponent
+    float backDist = 0;                    // 12-09 run-in: put the incoming member this far behind the tag spot once its move starts
     int loads = -1;                        // CostumeLoads at the match setup
     bool entryPad = false;                 // the entry's button came from a controller
     bool returnPending = false;            // tag key pressed during the partner's attack (assault): return after it
@@ -103,8 +106,14 @@ ULONGLONG g_lastTick = 0;
 // 11-22 rebuild step 2: fight timing in game frames. With the battle frame hook, "now" = battle frames run so far
 // (60 per second): stops while the game is paused, and both machines of an online match would count the same.
 // Without the hook (and in the offline test harness) it is the wall clock as before.
+// 12-05 (O2, online): the clock is the game's own frame counter (player +0xA70), kept monotonic across rounds in
+// g_time (frames). Online, a rollback sends the counter back a few frames: the tag state is then put back to what it
+// was before that frame (state ring below), so both machines decide the same tags on the same frames.
 ULONGLONG g_frames = 0;
-ULONGLONG NowMs() { return ue::FrameHookReady() ? g_frames * 1000 / 60 : GetTickCount64(); }
+uint32_t g_syncUntil = 0;                  // online: SyncLog logs every frame up to this game frame (after a tag)
+ULONGLONG g_time = 0;                      // game time in frames (TagFrame); NowMs() uses it once the frame hook runs
+bool g_gameClock = false;
+ULONGLONG NowMs() { return g_gameClock ? g_time * 1000 / 60 : GetTickCount64(); }
 bool g_rageConfirmed = false;              // rage offset proven (became 1 at low health)
 std::vector<uint8_t> g_common;
 std::map<int, std::wstring> g_files;       // character id -> .t7p path
@@ -154,7 +163,7 @@ bool ParseBlob(const std::vector<uint8_t>& raw, Blob& b, bool headerOnly) {
 }  // namespace
 
 const wchar_t* BossName(int charId) {
-    if (!g_files.count(charId + kBossKey)) return nullptr;
+    if (!kBosses || !g_files.count(charId + kBossKey)) return nullptr;
     switch (charId) {
     case 8: return L"최종전 헤이하치";
     case 9: return L"트루 데빌 카즈야";
@@ -363,9 +372,14 @@ bool OwnDown(uintptr_t player) {
 }
 
 // Opponent still in a combo (airborne, spinning, wall hit)? Lying on the floor or standing again = combo over.
+// 12-09: names alone missed knock-back launches (Kazuya WS2 -> dm_MAJIN_51_2, Heihachi WS2 -> sDm_nkd2BxC, spin
+// reactions sDm_dm_spin_*): the game's own state +0x428 == 14 marks any airborne/juggled reaction; "nkd" = knockdown
+// stagger (Sco_nkdown anim, falls into 14 by itself).
 bool InCombo(uintptr_t player) {
+    int32_t st = 0;
+    if (Rd(player + Off::SimpleState, st) && st == 14) return true;
     std::string n = CurMoveName(player);
-    return Starts(n, "sDw_") || Starts(n, "aDw_") || Starts(n, "wDm_") || Contains(n, "AIR") || Contains(n, "Air") ||
+    return Starts(n, "sDm_nkd") || Starts(n, "sDw_") || Starts(n, "aDw_") || Starts(n, "wDm_") || Contains(n, "AIR") || Contains(n, "Air") ||
            Contains(n, "SPIN") || Contains(n, "screw") || Contains(n, "Bound") || Contains(n, "bound");
 }
 
@@ -432,9 +446,12 @@ void DoTag(int side, uintptr_t player, TagKind kind) {
     // run-in, and writing the position across a forced move made a second jump of 1900-4200 units (user's play log).
     if (kind == TagKind::Assault || kind == TagKind::Return || kind == TagKind::Combo) DollBegin(side, s.active, -1);
     else if (kind == TagKind::Neutral || kind == TagKind::Raw) {   // TTT2 raw tag: the outgoing one backs out
-        int bi = FindMoveBySuffix(out.moveset, "_sDASHB");
+        int ri = !g_cfg.rawExitMove[0] ? -1 : g_cfg.rawExitMove[0] == '*' ? FindMoveBySuffix(out.moveset, g_cfg.rawExitMove + 1)
+                                                              : FindMoveByName(out.moveset, g_cfg.rawExitMove);   // "*_rp00" = any character's
+        int bi = ri >= 0 ? ri : FindMoveBySuffix(out.moveset, "_sDASHB");
         uintptr_t moves = 0; Rd(out.moveset + Mi::Table + Mi::T_Move * 16, moves);
-        if (bi >= 0 && moves) DollBegin(side, s.active, 24, 0, moves + (uintptr_t)bi * Mi::MoveStride);
+        if (bi >= 0 && moves && DollBegin(side, s.active, ri >= 0 ? g_cfg.rawExitFrames : 24, 0, moves + (uintptr_t)bi * Mi::MoveStride) && ri >= 0)
+            { if (g_cfg.rawExitTurn) DollRunAway((float)g_cfg.rawExitSpeed); }
     }
     HpState now;
     bool hp = s.hpOk && ReadHp(player, now);
@@ -460,6 +477,12 @@ void DoTag(int side, uintptr_t player, TagKind kind) {
         int jm = FindMoveByName(in.moveset, "Co_ChgInJmpBalS");
         target = jm >= 0 ? (uint32_t)jm : (in.entryRaw >= 0 ? (uint32_t)in.entryRaw : 0x8001);
     }
+    s.backDist = 0; s.runDir[0] = s.runDir[1] = 0;
+    if ((kind == TagKind::Raw || kind == TagKind::Neutral) && g_cfg.rawEntryMove[0]) {
+        int m = FindMoveByName(in.moveset, g_cfg.rawEntryMove);
+        if (m >= 0) { target = (uint32_t)m; s.backDist = (float)g_cfg.rawEntryBack; }
+        else Log("tag: run-in move %s not found", g_cfg.rawEntryMove);
+    }
     ForceMove(player, in.moveset, target);
     s.active ^= 1;
     ModelShow(side, s.active);
@@ -484,10 +507,11 @@ void DoTag(int side, uintptr_t player, TagKind kind) {
         Log("pos: P%d return swap at %.0f %.0f, opponent %.0f %.0f, distance %.0f", side + 1, me[0], me[2], op[0], op[2],
             sqrtf((me[0] - op[0]) * (me[0] - op[0]) + (me[2] - op[2]) * (me[2] - op[2])));
     }
-    s.posUntil = t + 450; s.posNext = 0;
+    s.posUntil = t + (target != 0x8001 && g_cfg.rawEntryMove[0] && (kind == TagKind::Raw || kind == TagKind::Neutral) ? 1600 : 450); s.posNext = 0;
     // teleport fix for the tag combo / raw tag only: the assault partner must chase the screwed opponent (11-22 test:
     // undoing the screw move's 977-unit jump left the partner far behind)
     Rd(player + 0xF4, s.tagPos); s.tagFrom = CurMoveName(player);   // +0xF4 = where the fighter really is
+    Log("pos: P%d tag spot %.1f %.1f", side + 1, s.tagPos[0], s.tagPos[2]);
     s.fixUntil = (kind == TagKind::Combo || kind == TagKind::Raw || kind == TagKind::Neutral || kind == TagKind::Throw ||
                   kind == TagKind::Down) ? t + 2000 : 0;
     s.fixHeld = false;
@@ -497,6 +521,7 @@ void DoTag(int side, uintptr_t player, TagKind kind) {
         kind == TagKind::Raw ? "tag after the move" : kind == TagKind::Throw ? "tag throw" : kind == TagKind::Crash ? "tag crash" :
         kind == TagKind::Down ? "tag from the floor" : "neutral",
         hp ? now.pct : -1, in.hp.pct, hp, s.rageOk && g_rageConfirmed, target);
+    if (GameIsOnline()) { uint32_t gf = 0; Rd(GamePlayer(0) + Off::Frame, gf); g_syncUntil = gf + 90; Log("tag: P%d tag at game frame %u", side + 1, gf); }
 }
 
 bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
@@ -511,11 +536,29 @@ bool KeyEdge(int side) {
     return edge;
 }
 
+// 12-05 (O2, online): the game's own input of this fighter. Both machines of an online match see the same value (the
+// key itself is only on one machine), so the tag can be decided the same way on both.
+uint32_t GameButtons(uintptr_t player) { uint32_t b = 0; Rd(player + Off::Buttons, b); return b; }
+bool GameTagEdge(Side& s, uintptr_t player) {
+    bool down = (GameButtons(player) & 0x2000) != 0;
+    bool edge = down && !s.raWasDown;
+    s.raWasDown = down;
+    return edge;
+}
+
+// the fighter is played on this PC: offline both are; online only g_localSide (set when the match starts, O3)
+int g_localSide = -1;
+bool LocalSide(int side) { return GameIsOnline() ? side == g_localSide : true; }
+// 12-08: the tag and the entry cut read this fighter's game input (+0x1A5C): always online (both machines see the same
+// input), offline with TagInput=Game for P1 and a P2 played with keys
+bool GameInputSide(int side) { return GameIsOnline() || (g_cfg.tagGameInput && (side == 0 || g_cfg.p2Tag == P2TagMode::Key)); }
+
 bool g_testTagPulse = false;      // debug (WallTest third item "tag"): P1 presses tag once at the screw
 
 bool WantsTag(int side, Side& s, uintptr_t player, uintptr_t opp) {
     if (side == 0 && g_testTagPulse) { g_testTagPulse = false; Log("walltest: tag pressed (opp %s)", CurMoveName(opp).c_str()); return true; }
     if (g_tagInput) return g_tagInput(side);
+    if (GameInputSide(side)) return GameTagEdge(s, player);
     if (side == 0 || g_cfg.p2Tag == P2TagMode::Key) return KeyEdge(side);
     if (g_cfg.p2Tag != P2TagMode::Auto) return false;
     // CPU AI: assault on its own screws now and then; tag out when clearly more hurt than the partner.
@@ -539,10 +582,11 @@ void WallTick(Side& s, uintptr_t opp) {
     else if (!s.comboOverSince) s.comboOverSince = now;
     if (s.screwUsed && s.comboOverSince && now - s.comboOverSince > 150) s.screwUsed = false;
     uint32_t want = g_cfg.wallScrew && !s.screwUsed && combo ? 881 : 901;
-    if (want == s.wallState) return;
     s.wallState = want;
-    for (int k = 0; k < 2; ++k)
-        if (s.alloc[k] && s.wallReq[k]) Wr(s.alloc[k] + s.wallReq[k], want);
+    for (int k = 0; k < 2; ++k) {                // 12-05: compare with the copy itself (a rollback restore may change want)
+        uint32_t now = 0;
+        if (s.alloc[k] && s.wallReq[k] && (!Rd(s.alloc[k] + s.wallReq[k], now) || now != want)) Wr(s.alloc[k] + s.wallReq[k], want);
+    }
 }
 
 // A new match on this side: decide solo/tag from the select-screen picks and install the movesets.
@@ -563,8 +607,17 @@ void SetupMatch(int side, uintptr_t player, uintptr_t cur) {
     // rematch without the select screen: same team as last time
     static int lastFirst[2] = {-1, -1}, lastPartner[2] = {-1, -1};
     static bool lastBoss[2][2] = {};
-    bool boss[2] = {g_sel.mainBoss[side] == cid, armed && g_sel.partnerBoss[side]};
-    bool reuse = !armed && !g_sel.visited[side] && lastFirst[side] == cid && lastPartner[side] >= 0;
+    bool boss[2] = {kBosses && g_sel.mainBoss[side] == cid, kBosses && armed && g_sel.partnerBoss[side]};
+    bool online = GameIsOnline();
+    if (online && !NetplayPaired()) {             // 12-08: online teams come from the launchers (this PC + the peer)
+        int op = -1; bool ob = false;
+        armed = NetTeam(side, op, ob) && op >= 0;
+        pid = armed ? op : -1;
+        boss[0] = false; boss[1] = kBosses && armed && ob;
+        g_sel.mainBoss[side] = -1; g_sel.partnerBoss[side] = boss[1];   // the model code reads these
+        Log("tag: P%d online team: partner %d%s (%s)", side + 1, pid, boss[1] ? " boss" : "", LocalSide(side) ? "this PC" : "the other player");
+    }
+    bool reuse = !online && !armed && !g_sel.visited[side] && lastFirst[side] == cid && lastPartner[side] >= 0;
     if (reuse) { armed = true; pid = lastPartner[side]; boss[0] = lastBoss[side][0]; boss[1] = lastBoss[side][1]; }
     g_sel.visited[side] = false;
     lastFirst[side] = cid; lastPartner[side] = armed ? pid : -1;
@@ -579,7 +632,7 @@ void SetupMatch(int side, uintptr_t player, uintptr_t cur) {
     bool tag = g_cfg.mode == Mode::Tag && armed && pid >= 0 && pid != cid;
     // own copy of the point character: assault/return moves and the wall-screw switch (solo sides too)
     // 11-26 boss version of the point character: its own blob even when playing solo
-    int okey = cid + (boss[0] && g_files.count(cid + kBossKey) ? kBossKey : 0);
+    int okey = cid + (kBosses && boss[0] && g_files.count(cid + kBossKey) ? kBossKey : 0);
     Blob* ob = (tag || g_cfg.wallScrew || okey != cid) ? GetBlob(okey) : nullptr;
     if (ob && Install(*ob, cid, s.alloc[0])) {
         s.m[0].moveset = s.alloc[0]; s.m[0].assault = (int)ob->assault; s.m[0].ret = (int)ob->ret; s.m[0].entry = (int)ob->ret + 1; s.m[0].entryRaw = (int)ob->ret + 2;
@@ -596,8 +649,8 @@ void SetupMatch(int side, uintptr_t player, uintptr_t cur) {
         return;
     }
     if (reuse) Log("tag: P%d rematch: same team as last time", side + 1);
-    else if (g_sel.firstId[side] != cid) Log("tag: P%d warning: loaded id %d differs from first pick %d", side + 1, cid, g_sel.firstId[side]);
-    int pkey = pid + (boss[1] && g_files.count(pid + kBossKey) ? kBossKey : 0);
+    else if (!online && g_sel.firstId[side] != cid) Log("tag: P%d warning: loaded id %d differs from first pick %d", side + 1, cid, g_sel.firstId[side]);
+    int pkey = pid + (kBosses && boss[1] && g_files.count(pid + kBossKey) ? kBossKey : 0);
     Blob* pb = GetBlob(pkey);
     if (!pb || !Install(*pb, cid, s.alloc[1])) return;
     s.m[1].moveset = s.alloc[1]; s.m[1].assault = (int)pb->assault; s.m[1].ret = (int)pb->ret; s.m[1].entry = (int)pb->ret + 1; s.m[1].entryRaw = (int)pb->ret + 2;
@@ -671,7 +724,7 @@ void AssaultTick(int side, Side& s, uintptr_t player, uintptr_t opp, uintptr_t c
     // 11-23 (user: "moves get swallowed"): the tag key during the partner's attack used to swap at once, so the attack
     // vanished before its hit (play log: returns at Dj_dsrp00n frame 3/112, Dj_co02 16/50). TTT2: control comes back
     // after the filler. The key is kept and the return fires once the attack's hit frames are over (or it is neutral).
-    if (key && now >= s.cooldownUntil && !entering && !neutral && !AttackDone(player)) {
+    if (key && now >= s.cooldownUntil && !entering && !neutral && !AttackDone(player) && !g_cfg.dollHits) {
         if (!s.returnPending) Log("tag: P%d return waits for the partner's attack (%s)", side + 1, n.c_str());
         s.returnPending = true;
         key = false;
@@ -710,6 +763,39 @@ void TeleportFix(int side, Side& s, uintptr_t player) {
     if (now > s.fixUntil) { s.fixUntil = 0; return; }
     std::string n = CurMoveName(player);
     if (n == s.tagFrom) return;                          // the forced move has not started yet
+    if (s.backDist != 0) {                               // 12-09 run-in: the whole run shifted along the line (+ = further back)
+        float p[3]{}, o[3]{}; uintptr_t opp = GamePlayer(1 - side);
+        if (opp && Rd(player + 0xF4, p) && Rd(opp + 0xF4, o)) {
+            float ux = s.tagPos[0] - o[0], uz = s.tagPos[2] - o[2], l = sqrtf(ux * ux + uz * uz);
+            if (l > 1) { ux /= l; uz /= l; }
+            s.runDir[0] = -ux; s.runDir[1] = -uz;
+            float dx = ux * s.backDist, dz = uz * s.backDist;
+            for (uintptr_t f : {0xE0, 0xF4, 0x160, 0x1A0}) {
+                float v[3]{};
+                if (!Rd(player + f, v)) continue;
+                Wr(player + f, v[0] + dx); Wr(player + f + 8, v[2] + dz);
+            }
+            Log("pos: P%d run-in shifted %.0f units back (%s, was at %.0f %.0f)", side + 1, s.backDist, n.c_str(), p[0], p[2]);
+        }
+        s.backDist = 0;
+        return;
+    }
+    // the run-in never passes the tag spot (its own run is ~4000 units; a wall behind shortens the start): held there
+    if (g_cfg.rawEntryMove[0] && n == g_cfg.rawEntryMove && (s.runDir[0] != 0 || s.runDir[1] != 0)) {
+        float p[3]{};
+        if (!Rd(player + 0xF4, p)) return;
+        float d = (p[0] - s.tagPos[0]) * s.runDir[0] + (p[2] - s.tagPos[2]) * s.runDir[1];
+        if (d > 0.5f) {
+            for (uintptr_t o : {0xE0, 0xF4, 0x160, 0x1A0}) {
+                float v[3]{};
+                if (!Rd(player + o, v)) continue;
+                Wr(player + o, v[0] - d * s.runDir[0]); Wr(player + o + 8, v[2] - d * s.runDir[1]);
+            }
+            if (!s.fixHeld) Log("pos: P%d run-in reached the tag spot (held, %.0f past)", side + 1, d);
+            s.fixHeld = true;
+        }
+        return;
+    }
     if (n.rfind("T7Tag_Entry", 0) != 0) {                // entry over (or replaced by an attack): stop holding
         if (s.fixHeld) Log("pos: P%d held on the tag spot until %s", side + 1, n.c_str());
         s.fixUntil = 0; s.fixHeld = false;
@@ -815,20 +901,35 @@ void SideTick(int side, double dt) {
     std::string en = CurMoveName(player);
     int cutFrom = -1, lockEnd = 0;
     if (en == "T7Tag_EntryRaw") { cutFrom = g_cfg.rawTagButtonFrames; lockEnd = g_cfg.rawTagFrames; }
+    else if (g_cfg.rawEntryMove[0] && en == g_cfg.rawEntryMove) { cutFrom = 43; lockEnd = 45; }   // 12-09 run-in: a button pressed on the way comes out on arrival
     else if (en == "T7Tag_Entry") { cutFrom = 12; lockEnd = g_cfg.comboTagFrames; }
-    else if (en == "T7Tag_Assault") { cutFrom = 4; lockEnd = 18; }
-    if (side == 0 && cutFrom >= 0) {
+    else if (en == "T7Tag_Assault") { cutFrom = 17; lockEnd = 18; }   // 12-05: the dash keeps its length (it must reach the opponent)
+    // 12-05 (O2, online): with TagInput=Game the press is read from the game's own input of that fighter, so both
+    // machines cut the lock on the same frame (the cut writes the fighter). Pressing the button again for the game
+    // (the press fell into the lock) is a new input: only the machine that plays this fighter may do it (LocalSide).
+    bool gameIn = GameInputSide(side);
+    if (cutFrom >= 0 && (gameIn || side == 0)) {
         int32_t f = 0; Rd(player + Off::MoveTimer, f);
         int pressed = 0;
-        if (GameWindowInFront()) for (int vk : {'U', 'I', 'J', 'K'}) if (KeyDown(vk)) { pressed = vk; break; }
-        int padBtn = GameWindowInFront() ? PadAttack(0) : 0;
-        if (!pressed && padBtn) { pressed = padBtn; s.entryPad = true; } else if (pressed && !s.entryCut) s.entryPad = false;
-        if (pressed && !s.entryCut) { s.entryCut = true; s.entryBtnAt = f; s.entryKey = pressed; }   // held or tapped
+        if (gameIn) {
+            uint32_t b = GameButtons(player);
+            pressed = b & 0x200 ? 'U' : b & 0x400 ? 'I' : b & 0x800 ? 'J' : b & 0x1000 ? 'K' : 0;
+        } else if (GameWindowInFront()) {
+            for (int vk : {'U', 'I', 'J', 'K'}) if (KeyDown(vk)) { pressed = vk; break; }
+        }
+        int padBtn = LocalSide(side) && GameWindowInFront() ? PadAttack(side) : 0;
+        if (!gameIn && !pressed && padBtn) pressed = padBtn;
+        if (pressed && !s.entryCut) { s.entryCut = true; s.entryBtnAt = f; s.entryKey = pressed; s.entryPad = padBtn != 0; }   // held or tapped
         if (s.entryCut && !s.entryDone && f >= cutFrom && f < lockEnd) {
-            Wr(player + Off::MoveTimer, (int32_t)lockEnd);
+            // 12-05 fix: writing the move frame (+0x1D4) does not end the move any more (measured: 45 -> 48, the entry
+            // ran its full length and the button pressed again at frame 48 fell into it). End it the way a tag forces a
+            // move: standing now, then the button press reaches the game as a fresh press from standing.
+            ForceMove(player, cur, 0x8001);
             s.entryDone = true;
-            if (s.entryPad) PadSynthPress(0, s.entryKey); else InputSynthPress(s.entryKey);   // the press itself fell into the lock: press it again
-            Log("tag: P%d %s cut by a button (pressed at frame %d, cut at %d, lock was %d)", side + 1, en.c_str(), s.entryBtnAt, f, lockEnd);
+            bool again = LocalSide(side) && (s.entryPad || side == 0 || GameIsOnline());   // the press fell into the lock: press it again
+            if (again) { if (s.entryPad) PadSynthPress(side, s.entryKey); else InputSynthPress(s.entryKey); }
+            Log("tag: P%d %s cut by a button (pressed at frame %d, cut at %d, lock was %d%s)", side + 1, en.c_str(), s.entryBtnAt, f, lockEnd,
+                again ? ", pressed again" : "");
         }
     } else { s.entryCut = false; s.entryDone = false; }
     bool key = WantsTag(side, s, player, opp);
@@ -865,7 +966,8 @@ void SideTick(int side, double dt) {
     if (key && now < s.cooldownUntil) Log("tag: P%d tag key ignored (cooldown %llu ms left)", side + 1, s.cooldownUntil - now);
     if (!key || now < s.cooldownUntil) return;
     if (OwnDown(player)) {                                // on the floor: tag crash (tag + right punch, partner rage) or get up and swap
-        bool punch = side == 0 && GameWindowInFront() && (KeyDown(g_cfg.crashKey) || PadAttack(0) == 'I');
+        bool punch = GameInputSide(side) ? (GameButtons(player) & 0x400) != 0     // game input: right punch (2), either side
+                                        : side == 0 && GameWindowInFront() && (KeyDown(g_cfg.crashKey) || PadAttack(0) == 'I');
         const Member& in = s.m[1 - s.active];
         HpState h; bool low = s.hpOk && ReadHp(player, h) && h.pct <= g_cfg.crashHealthPct;
         bool rage = in.rage > 0 || low;
@@ -907,10 +1009,10 @@ void ScrewTrace(int side, uintptr_t player, uintptr_t opp) {
 // the wall, the health it loses in the first WallHitWindow ms of the wall reaction is given back. The value restored
 // is the game's own raw health from the last tick of the spin (never computed); later wall reactions of the same
 // chain too, while the attacker is not attacking. Runs for both sides before SideTick.
+struct WallHit { std::string prev; HpState hp; HpState saved; ULONGLONG at = 0; bool fixed = false; };
+WallHit g_wall[2];                         // per victim (part of the rollback state)
 void WallDamageTick(int victim) {
-    struct W { std::string prev; HpState hp; HpState saved; ULONGLONG at = 0; bool fixed = false; };
-    static W w[2];
-    W& x = w[victim];
+    WallHit& x = g_wall[victim];
     uintptr_t v = GamePlayer(victim);
     if (!v) return;
     std::string n = CurMoveName(v);
@@ -943,6 +1045,68 @@ void WallDamageTick(int victim) {
         }
     }
     x.prev = n; x.hp = h;
+}
+
+// ---------------------------------------------------------------- game clock + rollback state ring (12-05, O2)
+// After every tick the whole tag state (both sides, wall-hit state) is saved under its game time. When the game frame
+// counter goes back by less than the ring (an online rollback re-simulates those frames), the state saved before that
+// frame is put back and the frames are ticked again with the real inputs. A larger jump (new round, new match, loading)
+// keeps the time running and empties the ring. Offline the counter only moves forward by one: nothing is restored.
+constexpr int kRing = 32;                  // 12-08: 16 -> 32 (a lag spike may roll back more than 15 frames)
+struct Snap { ULONGLONG t = ~0ull; Side side[2]; WallHit wall[2]; };
+Snap g_ring[kRing];
+uint32_t g_gfLast = 0;
+bool g_gfHave = false;
+int g_rollbacks = 0;
+
+void ClearSnaps() { for (auto& s : g_ring) s.t = ~0ull; }
+void SaveSnap() {
+    Snap& s = g_ring[g_time % kRing];
+    s.t = g_time; s.side[0] = g_side[0]; s.side[1] = g_side[1]; s.wall[0] = g_wall[0]; s.wall[1] = g_wall[1];
+}
+bool LoadSnap(ULONGLONG t) {
+    const Snap& s = g_ring[t % kRing];
+    if (s.t != t) return false;
+    int was[2] = {g_side[0].active, g_side[1].active};
+    g_side[0] = s.side[0]; g_side[1] = s.side[1]; g_wall[0] = s.wall[0]; g_wall[1] = s.wall[1];
+    for (int k = 0; k < 2; ++k)                          // what is shown follows the restored state
+        if (g_side[k].tag && g_side[k].active != was[k]) {
+            DollEnd(); ModelShow(k, g_side[k].active); ModelHudIcon(k, g_side[k].m[g_side[k].active].id);
+        }
+    return true;
+}
+// advance g_time from the game's frame counter; returns the time step in seconds
+double GameClock() {
+    g_gameClock = true;
+    uintptr_t p = GamePlayer(0); uint32_t gf = 0;
+    if (!p || !Rd(p + Off::Frame, gf)) { ++g_time; return 1 / 60.0; }
+    if (!g_time) g_time = GetTickCount64() * 60 / 1000;    // first fight frame: continue from the wall clock (same ms scale)
+    if (!g_gfHave) {
+        g_gfHave = true; g_gfLast = gf; ClearSnaps();
+        // 12-08 (online test 4 desync): g_time started from each PC's own wall clock, so NowMs() (frames * 1000 / 60,
+        // rounded down) rounded differently on the two machines and a wait could end one frame apart. Online the time
+        // starts on a whole second: both machines count the same milliseconds from here on.
+        if (GameIsOnline()) g_time = (g_time / 60 + 1) * 60; else ++g_time;
+        return 1 / 60.0;
+    }
+    int64_t d = (int64_t)gf - (int64_t)g_gfLast;
+    g_gfLast = gf;
+    if (d >= 1 && d <= 600) { g_time += (ULONGLONG)d; return d / 60.0; }
+    // 12-08: with the in-frame hook the logic only runs after a simulated frame, so the same frame again (d == 0) is a
+    // re-simulation too (the game restored the slot before it); after the whole frame (old path) d == 0 = no new frame
+    if (d == 0 && !ue::SimHookReady()) return 0;
+    if (d <= 0 && -d < kRing - 1) {                      // rollback: back to the state before frame gf
+        ULONGLONG target = g_time + d;
+        bool ok = LoadSnap(target - 1);
+        if (++g_rollbacks <= 20 || g_rollbacks % 100 == 0)
+            Log("clock: rollback %lld frames to game frame %u (%s, %d so far)", -d, gf, ok ? "tag state restored" : "NO saved state", g_rollbacks);
+        g_time = target;
+        return 1 / 60.0;
+    }
+    Log("clock: game frame jumped %lld -> %u (new round / match): time runs on, ring cleared", d, gf);
+    if (GameIsOnline()) g_time = (g_time / 60 + 1) * 60; else ++g_time;   // online: whole second (see above)
+    ClearSnaps();
+    return 1 / 60.0;
 }
 
 // debug (ini [Debug] WallTest=move1,move2): F9 arms; move1 is forced on P1 when P2 is in a jump, move2 when P2 is
@@ -1103,6 +1267,7 @@ void FightTick(double dt) {
     DollTick();                                   // first: a doll started below this frame gets its own first tick
     for (int s = 0; s < 2; ++s) WallDamageTick(s);
     for (int s = 0; s < 2; ++s) SideTick(s, dt);
+    if (GameIsOnline()) return;                   // debug keys read this PC's keyboard: never online
     WallTestTick();
     SoundTestTick();
     SlotLabTick();
@@ -1113,7 +1278,22 @@ void TagTick() {
     ULONGLONG now = GetTickCount64();
     double dt = g_lastTick ? (now - g_lastTick) / 1000.0 : 0;
     g_lastTick = now;
-    if (GameIsOnline()) return;
+    if (GameIsOnline()) {
+        // 12-08 online tag: the tag is the game's Rage Art button (synced input). The usual tag key presses that button
+        // for this PC's fighter (the keyboard key the game has for Rage Art: [Online] RaKey).
+        g_inFight = Fighting();
+        static bool was = false;
+        bool down = g_inFight && NetTagReady() && GameWindowInFront() && KeyDown(g_cfg.tagKey);
+        if (down && !was) {
+            InputSynthPress(g_cfg.onlineRaKey);
+            uintptr_t p0 = GamePlayer(0); uint32_t gf = 0; if (p0) Rd(p0 + Off::Frame, gf);
+            Log("tag: tag key -> Rage Art key 0x%02X for this PC's fighter (about game frame %u)", g_cfg.onlineRaKey, gf);
+        }
+        was = down;
+        // 12-09 N2 netplay: the select screen uses the TTT2 pick flow on this PC's P1 cursor (netplay.cpp syncs it)
+        if (NetplayPaired()) { if (!g_inFight) SelectTick(); else SelectPause(); }
+        return;
+    }
     std::lock_guard<std::mutex> lk(g_mx);
     bool f7 = GameWindowInFront() && KeyDown(VK_F7);
     if (f7 && !g_f7WasDown) ReloadEffects();
@@ -1129,16 +1309,135 @@ void TagTick() {
 // player structures, moves, health and positions are only written here, between two updates of the game itself.
 bool TagInFight() { return g_inFight; }
 bool TagSide(int side) { return side >= 0 && side < 2 && g_side[side].tag; }
-void TagFrame() {
-    if (g_cfg.mode != Mode::Tag || GameIsOnline()) return;
-    static ULONGLONG last = 0;
+// 12-06 (O3 test, [Online] Test=1): online the tag stays off; the frame callback only runs the game clock so the log
+// shows whether rollbacks reach it (clock: rollback ...) and how often it runs.
+// 12-08: also called with the online tag on (clock = false: TagFrame runs the clock itself)
+// 12-08 (online test 4 ended in a desync disconnect): every 30 game frames both machines log the same fight state.
+// A rollback re-simulates a frame and logs it again: the last line of a frame is the final one. Comparing the two
+// logs line by line shows the first frame where the machines differ (the bits of the floats, not rounded values).
+// 12-08 (online test 5: the sync lines matched bit for bit up to 0.2 s before the disconnect): the game checks more
+// than those fields. Both player structs (2 x 0x3670 bytes) go raw to T7Tag_sync.bin every 60 game frames and every
+// 5 frames after a tag; the two machines' files are compared offline (tools/probe/syncdiff.py) to find the first
+// field that differs. Record: 'T7SD', game frame, size, then the bytes. Capped at 64 MB per game start. 12-08 test 7: + battle globals and both motion blocks (SyncExtra).
+static bool CopyGuarded(void* dst, uintptr_t src, size_t n) {
+    __try { memcpy(dst, (const void*)src, n); } __except (1) { return false; }
+    return true;
+}
+void SyncDump(uint32_t gf, uintptr_t p1) {
+    static FILE* f = nullptr; static bool tried = false; static long long written = 0;
+    if (!(gf % 60 == 0 || (gf <= g_syncUntil && gf % 10 == 0))) return;   // test 8: every 10 after a tag
+    if (!tried) {
+        tried = true;
+        std::wstring dir = ModuleDir(g_selfModule), path = dir + L"T7Tag_sync.bin";
+        MoveFileExW(path.c_str(), (dir + L"T7Tag_sync.prev.bin").c_str(), MOVEFILE_REPLACE_EXISTING);
+        f = _wfopen(path.c_str(), L"wb");
+        Log("sync: raw player dumps to T7Tag_sync.bin %s", f ? "open" : "FAILED");
+    }
+    if (!f || written > 90ll * 1024 * 1024) return;   // test 6: the zip came out ~11x smaller than the raw dumps
+    constexpr uint32_t kSize = 0x3670 * 2, kExtraCap = 0x20000;
+    static uint8_t buf[kSize + kExtraCap];
+    if (!CopyGuarded(buf, p1, kSize)) return;
+    uint32_t n = kSize + (uint32_t)SyncExtra(buf + kSize, kExtraCap);   // + globals and motion blocks (test 7)
+    uint32_t hdr[3] = {0x44533754u, gf, n};
+    fwrite(hdr, sizeof hdr, 1, f); fwrite(buf, n, 1, f); fflush(f);
+    written += sizeof hdr + n;
+}
+
+void SyncLog() {
+    uintptr_t p[2] = {GamePlayer(0), GamePlayer(1)};
+    if (!p[0] || !p[1]) return;
+    uint32_t gf = 0; Rd(p[0] + Off::Frame, gf);
+    if (gf % 30 && gf > g_syncUntil) return;          // every frame for 90 frames after a tag
+    char buf[2][160];
+    ULONGLONG now = NowMs();
+    for (int k = 0; k < 2; ++k) {
+        uint32_t pos[3]{}, enc = 0; int32_t pct = 0, mt = 0; uint16_t mv = 0;
+        Rd(p[k] + Off::HealthEnc, enc);
+        Rd(p[k] + 0xF4, pos); Rd(p[k] + Off::HealthPct, pct); Rd(p[k] + Off::MoveId, mv); Rd(p[k] + Off::MoveTimer, mt);
+        const Side& s = g_side[k];
+        snprintf(buf[k], sizeof buf[k], "m%d a%d hp%d e%08X mv%u f%d x%08X y%08X z%08X cd%llu fix%llu", s.active, (int)s.assault,
+                 pct, enc, mv, mt, pos[0], pos[1], pos[2], s.cooldownUntil > now ? s.cooldownUntil - now : 0ull,
+                 s.fixUntil > now ? s.fixUntil - now : 0ull);
+    }
+    Log("sync: gf %u t%u | P1 %s | P2 %s", gf, (unsigned)(g_time % 60), buf[0], buf[1]);
+    SyncDump(gf, p[0]);
+}
+
+void OnlineStats(bool clock) {
+    static ULONGLONG t0 = 0, calls = 0, startTime = 0; static int rb0 = 0;
+    if (g_cfg.onlineTest) ProbeFrame();   // 12-08: does the game re-run its per-fighter step functions (rollback)?
+    if (!Fighting()) { if (clock) g_gfHave = false; return; }
     ULONGLONG now = GetTickCount64();
-    double dt = last ? (now - last) / 1000.0 : 0;
-    last = now;
+    bool first = !t0;
+    if (clock) GameClock();
+    ++calls;
+    if (first) { t0 = now; startTime = g_time; rb0 = g_rollbacks; calls = 0; }   // after the clock has its start time
+    if (now - t0 >= 10000) {
+        static long long fc0 = 0, ff0 = 0, fo0 = 0;
+        long long fc, ff, fo; ue::FrameStats(fc, ff, fo);
+        Log("clock: online 10 s: %llu frame callbacks, game time +%llu frames, rollbacks %d | frame function calls %lld (flag 0: %lld, other thread: %lld)",
+            calls, g_time - startTime, g_rollbacks - rb0, fc - fc0, ff - ff0, fo - fo0);
+        fc0 = fc; ff0 = ff; fo0 = fo;
+        t0 = now; calls = 0; startTime = g_time; rb0 = g_rollbacks;
+    }
+}
+void OnlineDiagFrame() { std::lock_guard<std::mutex> lk(g_mx); OnlineStats(true); }
+
+// 12-08 online tag: both machines must decide everything the same way, so the rules that change what happens in the
+// fight are the standard ones (the launcher's defaults) whatever this PC's ini says; looks and sounds stay as set.
+void OnlineRules(bool on) {
+    static bool applied = false;
+    static Config saved;
+    if (on == applied) return;
+    applied = on;
+    Config& c = g_cfg;
+    if (on) {
+        saved = c; Config d;
+        c.assaultEffects.clear(); c.returnEffects.clear();          // the data's own (same on both: same data CRC)
+        c.assaultBufferMs = d.assaultBufferMs; c.assaultWindowMs = d.assaultWindowMs; c.returnIdleMs = d.returnIdleMs;
+        c.comboTagFrames = d.comboTagFrames; c.rawTagFrames = d.rawTagFrames; c.rawTagButtonFrames = d.rawTagButtonFrames;
+        c.crashHealthPct = d.crashHealthPct; c.assaultReturnMove = false; c.wallScrew = false; c.tagInJump = false;
+        c.maxHealth = d.maxHealth; c.redPercent = d.redPercent; c.recoverPerSec = d.recoverPerSec;
+        c.noRageArts = true;                                        // the Rage Art button is the tag button
+        // 12-08 test 9: the game state (rollback slot) matched on both machines up to the disconnects; the looks go
+        // off online (model, HUD icon, managers, assault sound) to see whether they cause them. [Online] Look=1: on.
+        if (!c.onlineLook && !NetplayPaired()) { c.modelSwap = false; c.assaultSound.clear(); }   // N1 netplay: looks stay
+        Log("tag: online rules on (standard rules, tag = Rage Art button, Rage Arts removed for both, looks %s)",
+            c.onlineLook || NetplayPaired() ? "on" : "OFF");
+    } else {
+        c.assaultEffects = saved.assaultEffects; c.returnEffects = saved.returnEffects;
+        c.assaultBufferMs = saved.assaultBufferMs; c.assaultWindowMs = saved.assaultWindowMs; c.returnIdleMs = saved.returnIdleMs;
+        c.comboTagFrames = saved.comboTagFrames; c.rawTagFrames = saved.rawTagFrames; c.rawTagButtonFrames = saved.rawTagButtonFrames;
+        c.crashHealthPct = saved.crashHealthPct; c.assaultReturnMove = saved.assaultReturnMove; c.wallScrew = saved.wallScrew;
+        c.tagInJump = saved.tagInJump; c.maxHealth = saved.maxHealth; c.redPercent = saved.redPercent;
+        c.recoverPerSec = saved.recoverPerSec; c.noRageArts = saved.noRageArts;
+        c.modelSwap = saved.modelSwap; c.assaultSound = saved.assaultSound;
+        Log("tag: online rules off (this PC's settings again)");
+    }
+}
+
+void TagFrame() {
+    if (g_cfg.mode != Mode::Tag) return;
+    bool online = GameIsOnline();
+    if (online && !NetTagReady()) { if (g_cfg.onlineTest || g_cfg.onlineTag) OnlineDiagFrame(); return; }
     std::lock_guard<std::mutex> lk(g_mx);
+    OnlineRules(online);                          // 12-08: standard rules while the online tag is on
+    if (online) g_localSide = NetLocalSide();
     ++g_frames;
-    if (!Fighting()) { if (DollActive()) DollEnd(); return; }
+    if (g_cfg.stepProbe && !online) ProbeFrame();
+    // 12-08 (online test 4 desync): Fighting() is wall-clock based (move timer moved in the last 300 ms), so a hitch on
+    // one machine skipped tag frames there only. Online the callback runs inside the battle step (in-frame hook), which
+    // the game only calls in a fight: every call is a fight frame on both machines. Without that hook no online tag.
+    if (online && !ue::SimHookReady()) {
+        static bool told = false;
+        if (!told) { told = true; Log("tag: online tag needs the in-frame step hook (not installed): tag off"); }
+        return;
+    }
+    if (!(online || Fighting())) { if (DollActive()) DollEnd(); g_gfHave = false; return; }
+    double dt = GameClock();                      // 12-05: game frames (and rollback restore), not the wall clock
     FightTick(dt);
+    SaveSnap();
+    if (online) { SyncLog(); OnlineStats(false); }
     RecorderFrame(g_side[0].active, g_side[0].assault, DollActive());
 }
 

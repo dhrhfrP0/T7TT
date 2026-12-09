@@ -13,11 +13,15 @@ namespace {
 // ---- hardware write watch (SlotBp=slot:off): DR0 on every thread of the game; the vectored handler notes who wrote
 volatile uintptr_t g_bpAddr = 0;
 volatile LONG g_bpHits = 0;
+volatile LONG g_bpGen = 0;                 // 12-09: a new arm starts the report from 0 again
 uintptr_t g_bpRip[64], g_bpStack[64][12];
+uintptr_t g_bpSkip[8]; int g_bpSkipN = 0;     // 12-09: rips (exe offsets) not worth a sample (per-frame resets)
 
 LONG CALLBACK BpHandler(EXCEPTION_POINTERS* ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !g_bpAddr) return EXCEPTION_CONTINUE_SEARCH;
     if (!(ep->ContextRecord->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
+    for (int i = 0; i < g_bpSkipN; ++i)
+        if ((uintptr_t)ep->ContextRecord->Rip - GameBase() == g_bpSkip[i]) { ep->ContextRecord->Dr6 = 0; return EXCEPTION_CONTINUE_EXECUTION; }
     LONG n = InterlockedIncrement(&g_bpHits) - 1;
     if (n < 64) {
         g_bpRip[n] = (uintptr_t)ep->ContextRecord->Rip;
@@ -41,7 +45,7 @@ void ArmAllThreadsFrom(uintptr_t addr);
 void ArmAllThreads(uintptr_t addr) {
     static PVOID veh = nullptr;
     if (!veh) veh = AddVectoredExceptionHandler(1, BpHandler);
-    g_bpAddr = addr; g_bpHits = 0;
+    g_bpAddr = addr; g_bpHits = 0; InterlockedIncrement(&g_bpGen);
     HANDLE t = CreateThread(nullptr, 0, [](LPVOID a) -> DWORD { ArmAllThreadsFrom((uintptr_t)a); return 0; }, (LPVOID)addr, 0, nullptr);
     if (t) { WaitForSingleObject(t, 5000); CloseHandle(t); }
 }
@@ -68,7 +72,8 @@ void ArmAllThreadsFrom(uintptr_t addr) {
 }
 
 void BpReport() {
-    static LONG reported = 0;
+    static LONG reported = 0, gen = 0;
+    if (gen != g_bpGen) { gen = g_bpGen; reported = 0; }
     LONG n = g_bpHits; if (n > 64) n = 64;
     for (; reported < n; ++reported) {
         char buf[400]; int len = snprintf(buf, sizeof(buf), "slotlab: write #%ld at rip +0x%llX stack", reported,
@@ -153,7 +158,9 @@ void SlotLabTick() {
         if (g_cfg.slotBp[0] == '@') ArmAllThreads((uintptr_t)Num(g_cfg.slotBp.substr(1)));
         else {
             std::vector<std::string> f = Split(g_cfg.slotBp, ':');
-            uintptr_t p = f.size() == 2 ? GamePlayer((int)Num(f[0])) : 0;
+            g_bpSkipN = 0;
+            if (f.size() == 3) for (auto& k : Split(f[2], ',')) if (g_bpSkipN < 8) g_bpSkip[g_bpSkipN++] = (uintptr_t)Num(k);
+            uintptr_t p = f.size() >= 2 ? GamePlayer((int)Num(f[0])) : 0;
             if (p) ArmAllThreads(p + Num(f[1]));
         }
     }

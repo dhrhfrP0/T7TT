@@ -18,6 +18,7 @@ struct Config {
     // tag
     int  tagKey = VK_SPACE;      // P1 tag key (virtual key)
     int  p2TagKey = 'P';         // P2 tag key when P2Tag=Key
+    bool tagGameInput = false;   // [Tag] TagInput=Game (O2, 12-05): tag = the game's own Rage Art button (player +0x1A5C bit 0x2000)
     P2TagMode p2Tag = P2TagMode::Auto;
     bool tagInJump = true;       // play Co_ChgInJmpBalS on a neutral tag
     std::string assaultEffects;  // "id:value,id:value" rows for T7Tag_Assault (empty = blob defaults)
@@ -27,9 +28,32 @@ struct Config {
     int comboTagFrames = 20;     // tag combo entry: frames before the partner can act (TTT2 ~0.45 s to the first attack)
     int rawTagFrames = 60;       // raw / standing tag entry: fixed-pose frames (TTT2: buttons 0.75 s, guard 1.0-1.2 s)
     int rawTagButtonFrames = 45; // ... an attack button may cut it from here (TTT2: button moves before guard)
-    bool padTest = false;        // [Debug] PadTest: the test rig's virtual controller
+    int  padTest = 0;            // [Debug] PadTest=N: the test rig's virtual controller in XInput slot N-1
+    bool onlineTest = false;     // [Online] Test=1 (O3, net.cpp): T7TT link + rollback log online, the tag stays off
+    bool onlineTag = false;      // [Online] Tag=1 (12-08): tag online when both players have the same T7TT and data
+    int  onlinePartner = -1;     // [Online] Partner=<character id> chosen in the launcher (-1 = solo online)
+    bool onlinePartnerBoss = false; // [Online] PartnerBoss=1: the partner's boss version
+    // [Online] Look (12-08 test 9): 0 = online the tag changes no looks (model, HUD icon, sound / effect managers,
+    // assault sound): finds out whether the disconnects come from the look side or the fight side
+    bool onlineLook = false;
+    // [Netplay] (N1, 12-09, netplay.cpp): own lockstep netplay of an offline Versus match over Steam P2P
+    bool netplay = false;        // On=1
+    int  netplayRole = 2;        // Role=Host (0, plays P1) | Guest (1, plays P2) | Auto (2, decided when paired)
+    int  netplayDelay = 3;       // Delay: input delay in frames
+    int  netplayTest = 0;        // Test=1 record a local match's inputs, 2 play them back and compare (one PC)
+    int  onlineRaKey = 'O';      // [Online] RaKey: the keyboard key of the game's Rage Art button (the tag key presses it online)
+    bool stepProbe = false;      // [Debug] StepProbe: count calls of game step functions (O2, probe.cpp)
     bool doll = true;            // (11-23) the outgoing member stays on screen and finishes its move (look only)
     int dollMinFrames = 10, dollMaxFrames = 90;
+    bool dollHits = false, dollHitsAny = false, rawExitTurn = true;       // 12-09 research: the doll's attack hits for real (second pass of the game's hit phase)
+    // 12-09 TTT2 raw / neutral tag (user: "the partner just appears, no delay = as strong as an assault"): the outgoing
+    // member turns and runs off (doll), the incoming one runs in from behind with the game's own change-in run
+    // (Co_ChgInStd_7CS, 45 frames, ~4000 units: started RawEntryBack further back, held at the tag spot) - TTT2 video:
+    // press -> partner in place ~0.5 s, buttons ~0.75 s. RawEntryMove= (empty) = the old standing entry on the spot.
+    char rawEntryMove[40] = "";
+    int rawEntryBack = 0;
+    char rawExitMove[40] = "";   // 12-09 the outgoing doll's run-off move ("" = back dash)
+    int rawExitFrames = 24, rawExitSpeed = 0;        // ... started this many units behind the tag spot (away from the opponent)
     int crashHealthPct = 40;     // tag crash: the partner counts as raging when the active one is this low
     int crashKey = 'I';          // tag crash = tag + this key while down (TTT2: TAG + 2 = right punch)
     bool partnerCustom = true;   // PartnerCostume=Custom: the player's customized costume for the partner (else default)
@@ -74,18 +98,23 @@ std::string ReadCStr(uintptr_t addr, size_t max = 64);
 
 // ---- game ----
 uintptr_t GameBase();
-bool GameIsOnline();                 // in a Steam lobby: all moveset changes must be off
+bool GameIsOnline();                 // also true while T7TT netplay is paired (netplay.cpp): the online rules apply
+void NetplayInstall(); void NetplayTick(); bool NetplayPaired(); int NetplayLocalSide();
+bool NetplayTeam(int side, int& partner, bool& boss); bool NetplaySameBuild();                 // in a Steam lobby: all moveset changes must be off
 uintptr_t GamePlayer(int side);      // 0 = P1, 1 = P2; 0 if not in a match
 
 // Player structure offsets (latest Steam build). Sources: TKMovesets game_addresses.ini, TekkenBot memory_address.ini.
 namespace Off {
 constexpr uintptr_t CurMove   = 0x220;   // Move* playing now
+constexpr uintptr_t Frame     = 0xA70;   // u32 game frame counter of the battle (12-05: +1 per battle frame, in the rollback ring)
 constexpr uintptr_t MoveTimer = 0x1D4;   // frame of the current move (99999 ends it)
 constexpr uintptr_t MoveId    = 0x350;   // u16 current move id
+constexpr uintptr_t SimpleState = 0x428; // i32 game's own state (12-09 measured): 3 standing, 1 standing hit stun, 14 airborne/juggled, 12/13 down face up/down
 constexpr uintptr_t LastHit   = 0x360;   // i32 damage of the last hit taken (not the total; verified 11-20)
 constexpr uintptr_t HealthEnc = 0x14E8;  // u32 health, encrypted by the game: copied as-is, never computed
 constexpr uintptr_t HealthPct = 0x1508;  // i32 health percent 0..100 (verified 11-20: 100 -> 85 after 26 of 175)
 constexpr uintptr_t Rage      = 0x99C;   // rage flag                                 [TekkenBot, unverified]
+constexpr uintptr_t Buttons   = 0x1A5C;  // u32 buttons held this frame, the game's own synced input: 1=0x200 2=0x400 3=0x800 4=0x1000 RA=0x2000 (12-05)
 constexpr uintptr_t NextMove  = 0xDA0;   // Move* to play next
 constexpr uintptr_t CamMota   = 0x14A0;  // 2 MOTA pointers (throw cameras)
 constexpr uintptr_t Motbin    = 0x1520;  // 5 moveset pointers
@@ -133,7 +162,21 @@ struct OverlaySide {
 };
 void TagOverlaySnapshot(OverlaySide out[2]);
 // model swap (model.cpp / engine.cpp)
-namespace ue { bool InstallHook(); bool InstallFrameHook(void (*cb)()); bool FrameHookReady(); }
+namespace ue { bool InstallHook(); bool InstallFrameHook(void (*cb)()); bool FrameHookReady();
+               void FrameStats(long long& calls, long long& flag0, long long& other);
+               bool InstallSimHook(); bool SimHookReady(); }
+void NetInstall();                   // [Online] Test / Tag (net.cpp)
+void NetTick();
+bool NetTagReady();                  // online, both players have the same T7TT + data and want the tag (12-08)
+bool NetTeam(int side, int& partner, bool& boss);  // online team of that side (local = launcher, other = peer)
+int NetLocalSide();                  // the side this PC plays online (0 / 1, -1 = unknown)
+void ProbeInstall();                 // [Debug] StepProbe (probe.cpp)
+void ProbeFrame();
+// 12-08 (online test 6): the rest of what the game's rollback save (0x140783A70) copies besides the player structs:
+// the battle globals (0x2B0 bytes) and each fighter's motion block (+0xC40, 0x3880 bytes). Game thread only.
+// Writes up to cap bytes into out, returns the byte count (0 = not available).
+size_t SyncExtra(uint8_t* out, size_t cap);
+void ProbeMark(uint64_t kind, uint64_t flag);   // frame function entry 0xFE / exit 0xFD (no-op without the probe)
 void TagFrame();                     // game thread, once per battle frame (frame hook): the fight logic
 bool ModelAvailable();
 void ModelPrepare(int side, int mainId, int partnerId, int oppId);   // match setup: the partner's costume meshes
@@ -145,7 +188,9 @@ void ModelForget(int side);
 void ModelSpawnDouble(int side, int playerNumber = -1);   // research: a look-only second character actor
 extern uintptr_t g_doubleActor;
 bool ModelDoll(int side, int member, bool show);   // the look-only second actor of that side, dressed as that member
-bool DollBegin(int side, int member, int frames, uintptr_t idleMove = 0, uintptr_t startMove = 0);  // doll.cpp: the outgoing member keeps playing its move (-1 = rest of it); idleMove: then stands until DollEnd
+bool DollBegin(int side, int member, int frames, uintptr_t idleMove = 0, uintptr_t startMove = 0);
+void DollHitHook();   // 12-09 doll.cpp: research switch [Tag] DollHits=1
+void DollRunAway(float speed);   // 12-09 doll.cpp: the doll turns its back to the opponent and runs off (units per frame)  // doll.cpp: the outgoing member keeps playing its move (-1 = rest of it); idleMove: then stands until DollEnd
 uintptr_t DollSource();                            // the running doll's player copy (0 if none)
 int DollSide();
 void DollTick();                                   // every battle frame (game thread)
@@ -161,6 +206,13 @@ unsigned short PadButtons(int side);
 void PadSynthPress(int side, int vk);
 void PadConfig(const char* tagName);
 bool PickPadKey(int vk);                           // select.cpp: one new press; true = hide it from the game
+// 12-09 N2 virtual second controller (XInput slot 3, netplay only) and the netplay menu driver
+bool VPadOn(); bool VPadSlot(DWORD user); bool VPadIdle(); void VPadTap(unsigned short mask); bool PadRealConnected();
+void NetplayPadSeen(unsigned short down);          // netplay.cpp: new presses of this PC's real controllers
+bool NetplayBlockInput();                          // netplay menus driven by the mod: this PC's keys / pads stay out
+int NetplayCommitMain(int side);                   // character the netplay commit gives this side (-1 = not netplay)
+int SelectClaimed();                               // Versus: players that pressed START (0-2), -1 = no select screen
+bool SelectVs();                                   // this select session is Versus (both cursors from the start)
 bool TagInFight();                                 // tag.cpp
 bool TagSide(int side);
 void CostumeInstall();                             // costume.cpp
@@ -191,9 +243,12 @@ struct SelectState {
     volatile int bossHover[2] = {-1, -1};     // 11-26 boss version switched on (O / pad Y) for this character id
     volatile int mainBoss[2] = {-1, -1};      // character id of the main / solo pick played as its boss version
     volatile bool partnerBoss[2] = {false, false};
+    volatile int pickedId[2] = {-1, -1};      // 12-09 the id the game confirmed for the side's last pick (solo / partner)
 };
 // 11-26 boss versions (story moves, versus damage): character id -> its .t7p key and shown name, nullptr = none
 constexpr int kBossKey = 1000;
+// 12-09 user: "보스 캐릭터, 스토리 캐릭터 전부 없애자" - boss versions off (O key goes to the game, boss flags stay 0)
+constexpr bool kBosses = false;
 const wchar_t* BossName(int charId);
 uintptr_t BossSet(int charId);
 void ModelBossSolo(int side, int mainId);  // model.cpp: a solo boss main's extra parts (wings / hair)       // model.cpp: the boss version's story costume set (game thread)

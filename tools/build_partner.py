@@ -33,12 +33,15 @@ from t7data import Tkdata, Moveset, DATA_ROOT, NONE, TABLES, STRIDES  # noqa: E4
 from anim import mota_to_little, mota_anims, layout  # noqa: E402
 
 VERSION = 6        # file format (the DLL checks it: src/tag.cpp kVersion)
-DATA_REV = 2       # move data revision: bump when the moves change so installs build again (2 = 0.2 Heaven's Door)
+DATA_REV = 3       # move data revision: bump when the moves change so installs build again (2 = 0.2 Heaven's Door, 3 = 12-09 boss commands)
 STAMP = f"{VERSION}.{DATA_REV}"
 HEADER = 0x70
 T = {name: i for i, name in enumerate(TABLES)}
 NO_ROUTE = {0x22E, 0x22F, 0x27A, 0x32B, 0x27C}
-EXCLUDED = {"zak"}  # no screw / tag-in moves
+EXCLUDED = {"zak",  # no screw / tag-in moves
+            "ja4", "bs7", "ykz", "yhe"}  # 12-09 user: story characters removed
+# 12-09 user: "보스 캐릭터, 스토리 캐릭터 전부 없애자" - boss versions are not built (spec kept below; True = back on)
+BOSSES = False
 EFFECT_ROWS = 24     # capacity of the effect block (rows of 0xC), the standing move's own props follow ours
 INSTANT = 0x8001
 # Default tag assault presentation (all instant, all self-expiring). The DLL can rewrite these from T7Tag.ini.
@@ -135,7 +138,7 @@ VARIANTS = {  # file code -> base character, story battles, which story moves (t
     # (user: not needed)
     "hei_fb": dict(base="hei", battles={25}, name="Final Battle Heihachi", targets=r"_7CS$|^He_m_p02$|_CH14BT4",
                    open=[(r"^He_hadoh03$", r"^He_hadoh03H_7CS$")], allow=r"^He_RageArts0[12]_Treasure_7CS$",
-                   never=r"^He_dslp_SH$|^He_rp00BEX_y$|^He_zutukiEX",
+                   never=r"^He_dslp_SH$|^He_rp00BEX_y$|^He_zutukiEX|^He_m_k00_CS$",  # 12-09: k00_CS = the auto 6-sweep start
                    adds=[("std", press(P2 | K1 | K2), "He_RageArts01_CH14BT4_7CS"),  # final battle Rage Art
                          ("std", press(P1 | K1 | K2), "He_RageArts01_Treasure_7CS")],  # treasure boss Rage Art
                    hit_fx=HIT_FX,
@@ -188,9 +191,75 @@ VARIANTS = {  # file code -> base character, story battles, which story moves (t
                          ("std", press(P1 | P2 | K2), "Ka_nyoidob2_bs7_7CS")]),       # ch.13 boss teleport
 }
 # Final Battle Heihachi also gets the treasure boss's 6-kick string (3 k follow-up -> 15 10 8 8 8 8 + 20 / 10)
-VARIANTS["hei_fb"]["open"] += [(r"^He_m_k00$", r"^He_m_k00_CS$"), (r"^He_m_k0\dM?_CS$", r".")]
-# (11-28 22nd round - manual 6 hell sweeps, Kazuya df+2,1,2 on buttons, versus Rage Drive, Heaven's Door start motion -
-# rolled back the same day at the user's request; the spec keys edit / anim / close-any stay available)
+# 12-09 (user, again after the 11-28 rollback): each sweep on its own input like the normal hell sweep, 6 in all.
+# Sweep 1 = the normal He_m_k00 (all its options); its next-sweep input (on time, or early through the game's buffered
+# copy He_m_k00EN) goes to the treasure string He_m_k01M_CS ... He_m_k05M_CS: 3 k / 6 k = next sweep (input from the
+# sweep's first frame, it changes where the boss's did), u = He_dslp30, N k = He_k00 (sweeps 3-6, the boss's finishers)
+VARIANTS["hei_fb"]["open"] += [(r"^He_m_k0\dM?_CS$", r".")]
+VARIANTS["hei_fb"]["edit"] = [
+    dict(src=r"^He_m_k00(EN)?$", tgt=r"^He_m_k01M?$", new="He_m_k01M_CS"),   # hit (M) and whiff; a block stops
+    dict(src=r"^He_m_k0[1-4]M_CS$", tgt=r"^He_m_k0[2-5]M_CS$", cmd=press(K2, 0x48), req=[], xd=16),
+    dict(src=r"^He_m_k0[2-5]M_CS$", tgt=r"^He_dslp30$", cmd=press(P1), req=[], early=True, xd=16),
+    dict(src=r"^He_m_k0[2-5]M_CS$", tgt=r"^He_k00$", cmd=press(K2, 0x20), req=[], early=True, xd=16)]
+# (xd 16 = cancel extra 0x182: the next move starts at its frame 1; the boss's auto rows started it at 25 = after its window)
+# 12-09: no attack by itself (RANDOM_REQ rule): the treasure boss's random / late AUTO follow-ups stay closed for the
+# three story bosses (11-28 user: "4 u came out in a combo without input" = Heihachi's random 4 i after uppercuts)
+# 12-09 (30): the real sweeps stop on block with cAG_naraku2 at the hit frame (row first, before any input row);
+# the treasure chain had no such row: a blocked sweep went on. Whiffs go on (as in the real string).
+VARIANTS["hei_fb"]["prepend"] = [dict(dst=r"^He_m_k0[1-5]M_CS$", donor="He_m_k02M", tgt=r"^cAG_naraku2$")]
+for _v in ("hei_fb", "kaz_td", "mrx_16"):
+    VARIANTS[_v]["no_auto"] = True
+# True Devil Kazuya 12-09 (user: "split it into 3 i, u, i, in combos only, like a real command"): df+2 (Kz_majin_00) ->
+# 1 (Kz_vipLP) -> 2 (Kz_bdyTuki), each hit on its own button within the hit's input window (the boss chained them by
+# itself). 614 = 0: the opponent is in a combo (verified 11-28: a whiff or a standing hit does not go on, a juggle does).
+# Kz_vipLP stays itself (its frame-1 swaps to the story EX / devil version have no third hit) with the EX damage 40
+VARIANTS["kaz_td"]["edit"] = [
+    dict(src=r"^Kz_majin_00$", tgt=r"^Kz_vipLP$", cmd=press(P1), req=[(33224, 6)], first_only=True),   # 12-09 (31): on hit (story row cond)
+    dict(src=r"^Kz_vipLP$", tgt=r"^Kz_bdyTuki$", cmd=press(P2), req=[(33224, 6)], first_only=True)]   # (was 614 = juggled only)
+# 12-09 (30): TDK 10-hit (1+2+3) split into buttons the way the game's own 10-hit (SPKzA_*, dash 2,1,2,2,3,4) is
+# built: same animations and transition frames, input from frame 1 up to the hit frame, no hit/block condition, and
+# every hit its own move = its own recovery when the string stops. Hits 7-9 take the inputs of the normal moves with
+# that animation (b+2 elbow, knee-body-seiken 1, WS2 uppercut), hit 10 = b+1+4 (Kz_kazup00), held = its strong end.
+_TH = "Kz_CH14_2_10com%s"
+VARIANTS["kaz_td"]["edit"] += [
+    dict(src="^" + _TH % 1 + "$", tgt="^" + _TH % 2 + "$", like=("SPKzA_rpF", r"^SPKzA_rplp$"), req=[]),
+    dict(src="^" + _TH % 2 + "$", tgt="^" + _TH % 3 + "$", like=("SPKzA_rplp", r"^SPKzA_lprp$"), req=[]),
+    dict(src="^" + _TH % 3 + "$", tgt="^" + _TH % 4 + "$", like=("SPKzA_lprp", r"^SPKzA_rprp$"), req=[]),
+    dict(src="^" + _TH % 4 + "$", tgt="^" + _TH % 5 + "$", like=("SPKzA_rprp", r"^SPKzA_rplk$"), req=[]),
+    dict(src="^" + _TH % 5 + "$", tgt="^" + _TH % 6 + "$", like=("SPKzA_rplk", r"^SPKzA_lkrk$"), req=[]),
+    dict(src="^" + _TH % 6 + "$", tgt="^" + _TH % "7_CS" + "$", cmd=press(P2), early=True, keep_extra=True, req=[]),
+    dict(src="^" + _TH % "7_CS" + "$", tgt="^" + _TH % "8_CS" + "$", cmd=press(P1), early=True, keep_extra=True, req=[]),
+    dict(src="^" + _TH % "8_CS" + "$", tgt="^" + _TH % "9_CS" + "$", cmd=press(P2), early=True, keep_extra=True, req=[]),
+    dict(src="^" + _TH % "9_CS" + "$", tgt="^" + _TH % "10_CS" + "$", cmd=press(P1 | K2), early=True, keep_extra=True, req=[]),
+    dict(src="^" + _TH % "10_CS" + "$", tgt="^" + _TH % "10E_CS" + "$", like=("Kz_kazup00", r"^Kz_kazup00E$"), req=[])]
+# hit 6 re-enters itself every frame 1-30 (boss row): that drops a 2 pressed early; closed
+VARIANTS["kaz_td"]["close"] += [(r"^Kz_CH14_2_10com6$", r"^Kz_CH14_2_10com6$", None)]
+VARIANTS["kaz_td"]["close"] += [(r"^Kz_vipLP$", r"^Kz_vipLP_(EX_7CS|Dv)$", None),
+                                # the boss's random air recovery (545) when juggled; 7/8/9 + u+i / j+k stay
+                                (r"^sDw_AIR00_$", r"^Kz_Ukemi[12]_7CS$", 545),
+                                # Heaven's Door after the Rage Drive: u / u/f held on hit like the versus one (the
+                                # game's own 0x300 row), not by itself (treasure / test-mode rows)
+                                (r"^Kz_dslp_EX(_grd)?$", r"^Kz_dsrp00n_EX$", None, 0),
+                                # the same for the hell sweep's devil follow-up and its Heaven's Door (the story's
+                                # rows did both by themselves; the game's own input rows 0x80ff / 0x300 stay)
+                                (r"^Kz_naraku_up$", r"^Kz_narakudslp$", None, 0),
+                                (r"^Kz_narakudslp$", r"^Kz_dsrp00n$", None, 0)]
+# 12-09 (user: "the true devil red goes into Heaven's Door by itself; take the normal Kazuya's red, motion and input,
+# only the true devil's damage"): f,n,d,df+1+4 = the versus Rage Drive Kz_dslp_EX (rage like the normal Kazuya) with
+# the story one's 45. The story one (SKz_dslp_EX_7CS: no rage, Heaven's Door on every hit) stays closed
+VARIANTS["kaz_td"]["never"] += r"|^SKz_dslp_EX"
+# 12-09 (31) user: "앞 양손이 없어졌어" - TDK's f+1+2 was the frame-1 swap into Kz_vipLP_EX_7CS (closed for 기원권's 2nd
+# hit); the f+1+2 inputs now go straight to it, 기원권 keeps the plain move.
+VARIANTS["kaz_td"]["gretarget"] = [("Kz_vipLP", "Kz_vipLP_EX_7CS")]
+# (chest beam SKz_BreastBeam stays out: 11-28 user, story-only projectile = a flash without a beam)
+# 12-09 (31) user: 기원권 3연 "너무 멀리 날아가, 콤보 이행 할만하게": in a juggle hits 2-3 pushed 30 (reaction 2); the
+# story's own rows for this string use reaction 6 (push 15, the juggle filler value of Kazuya's 1,2)
+# standing: 2nd hit = 기원권's own stagger (reaction 187, pulls in), 3rd hit = straight-up launch, push 10 (172, Kz_m_p02's)
+# hit 3 only comes after hit 2 hit (a combo hit): recovery 52 -> 36 so the launch can be followed (dash + attack)
+VARIANTS["kaz_td"]["end_at"] = {"Kz_bdyTuki": 36}
+VARIANTS["kaz_td"]["react"] = [("Kz_vipLP", [(614, 0)], 6), ("Kz_vipLP", [], 187),
+                               ("Kz_bdyTuki", [(614, 0)], 6), ("Kz_bdyTuki", [], 172)]
+VARIANTS["kaz_td"]["damage"].update(Kz_dslp_EX=45, Kz_vipLP=40)
 # 11-28 (user: Heaven's Door should fly and slam like Tag 2): the body motion is the same in both games (Ndv_air_f,
 # shared with Devil Jin: rise holding the opponent, flip, dive, slam); the difference is the camera. Tekken 7 plays a
 # cinematic throw camera (0x843c = throw camera 0x15: low angle up into the sky, then top-down on the slam); Tag 2 keeps
@@ -235,6 +304,11 @@ def hit_rows(ms, i):
 
 def max_damage(ms, i):
     return max([ms.u32(ms.row("hitCondition", h) + 8) for h in hit_rows(ms, i)] or [0])
+
+
+# test-only (T7TT_TEST_RD=1): the Rage Drive without rage, to look at it in practice mode (never in a release build)
+if os.environ.get("T7TT_TEST_RD"):
+    VARIANTS["kaz_td"]["edit"].append(dict(src=r"^Kz_shoryu01$", tgt=r"^Kz_dslp_EX$", req=[], first_only=True))
 
 
 def plan_variant(ms, spec, log=print):
@@ -346,6 +420,19 @@ def plan_variant(ms, spec, log=print):
                 key = ("cancel", c["row"])
                 rewrite[key] = (command, names[tgt], c["extradata"], c["det_start"], c["det_end"], c["start"])
                 log(f"  retarget {src} {command:#x} row {c['row']} -> {tgt}")
+    # 12-09 (31) end a move earlier: its [end] row (0x8000) starts at frame f
+    for nm_, f_ in spec.get("end_at", {}).items():
+        for k, c in ms.move_cancels(names[nm_]):
+            if k == "main" and c["command"] == 0x8000:
+                rewrite[("cancel", c["row"])] = (0x8000, ms.resolve(c["move_id"]), c["extradata"], f_, c["det_end"], f_)
+                log(f"  end_at {nm_} row {c['row']} f{c['start']} -> f{f_}")
+    # 12-09 group rows (shared command lists, e.g. f+1+2 from standing) into src sent to tgt; main rows stay
+    for src, tgt in spec.get("gretarget", []):
+        for g in range(ms.count("groupCancel")):
+            c = ms.cancel("groupCancel", g)
+            if c["command"] not in (0, 0x800C) and ms.resolve(c["move_id"]) == names[src]:
+                rewrite[("groupCancel", g)] = (c["command"], names[tgt], c["extradata"], c["det_start"], c["det_end"], c["start"])
+                log(f"  gretarget group row {g} {c['command']:#x} {src} -> {tgt}")
     # 11-28 rows edited in place: dict(src, tgt = name patterns; new = other target; cmd = a button input instead (its
     # input-buffer data from a plain row of the moveset with that input; early = taken from frame 1 on, like the
     # game's buffered rows); req = new requirements; first_only = the
@@ -373,6 +460,15 @@ def plan_variant(ms, spec, log=print):
                     t_ = (same or tmpl_rows[command])[0]
                     extra = t_["extradata"]
                     d0, d1 = (t_["det_start"], t_["det_end"]) if same and not e.get("early") else (1, c["start"])
+                if e.get("like"):                           # 12-09: a game row's input, extra and window
+                    lm, lt = e["like"]
+                    lc = [d for kk, d in ms.move_cancels(names[lm]) if kk == "main" and d["command"] not in (0, 0x8000)
+                          and re.search(lt, ms.move_name(ms.resolve(d["move_id"])))]
+                    assert lc, e["like"]
+                    command, extra, d0, d1 = lc[0]["command"], lc[0]["extradata"], lc[0]["det_start"], lc[0]["det_end"]
+                    d1 = min(d1, c["start"]) if d1 >= c["start"] and lc[0]["start"] == d1 else d1
+                if e.get("keep_extra"):                     # the row's own entry frame (boss strings' 0x985)
+                    extra = c["extradata"]
                 if e.get("xd") is not None:                 # a cancel-extra row index (moveset specific)
                     extra = e["xd"]
                 tgt = names[e["new"]] if e.get("new") else ms.resolve(c["move_id"])
@@ -408,12 +504,20 @@ def build(td: Tkdata, code: str, variant=None, log=print):
             r = ms.row("hitCondition", h)
             if ms.u32(r + 8):
                 struct.pack_into("<I", mot, r + 8, d)
+    # 12-09 (31) juggle reaction of a move's hit rows (requirement list == req) -> another reaction row (index)
+    for nm_, req_, ridx in (VARIANTS[code].get("react", []) if variant else []):
+        mi = [k for k in range(ms.count("move")) if ms.move_name(k) == nm_][0]
+        for h in hit_rows(ms, mi):
+            r = ms.row("hitCondition", h)
+            if ms.requirements(ms.u64(r)) == req_:
+                struct.pack_into("<Q", mot, r + 0x10, ridx); log(f"  react {nm_} hit row {h} -> reaction {ridx}")
     for (t, i), (command, mv, extra, d0, d1, st) in rewrite.items():
         r = ms.row(t, i)
         struct.pack_into("<QQQIIIH", mot, r, command, ms.u64(r + 8), extra, d0, d1, st, mv)
     req_rows = sum(len(v) + 1 for v in req_over.values())
     # variants: extra move properties (frame, id, value) added to a move's own list (copied to the tail)
     names_ = {ms.move_name(i): i for i in range(ms.count("move"))}
+    len_over = (VARIANTS[code].get("end_at", {}) if variant else {})
     spec_ = VARIANTS[code] if variant else BASE_TWEAKS.get(code, {})
     prop_over = {}
     for k, v in spec_.get("props", {}).items():       # value may be a move name (-> its index)
@@ -500,6 +604,18 @@ def build(td: Tkdata, code: str, variant=None, log=print):
         return rows
     spin_moves = {i: raw_rows(i) for i in range(n_moves) if ms.move_name(i).startswith("sDw_AIR_SPIN")}
     spin_total = sum(len(r) for r in spin_moves.values())
+    # 12-09 prepend: a game row (donor move's row to tgt) put FIRST in another move's list, copied to the tail - the
+    # boss chains' moves have no spare rows (hell sweep CS chain: the block stop cAG_naraku2 the real sweeps have)
+    pre_moves = {}
+    for pp in spec_.get("prepend", []):
+        donor = [c["row"] for kind, c in ms.move_cancels(names_[pp["donor"]])
+                 if kind == "main" and re.search(pp["tgt"], ms.move_name(ms.resolve(c["move_id"])) or "")]
+        assert donor, pp
+        for nm, i in sorted(names_.items(), key=lambda x: x[1]):
+            if re.search(pp["dst"], nm):
+                pre_moves[i] = donor[:1] + pre_moves.get(i, raw_rows(i))
+                log(f"  prepend {nm} <- {pp['donor']} row {donor[0]} -> {ms.move_name(ms.resolve(ms.cancel('cancel', donor[0])['move_id']))}")
+    pre_total = sum(len(r) for r in pre_moves.values())
 
     arc_off = align(len(mot))
     tail_off = align(arc_off + len(arc))
@@ -512,7 +628,8 @@ def build(td: Tkdata, code: str, variant=None, log=print):
     hc_new = align(wall_req + 16)
     can_new = align(hc_new + (n_hc + extra_hc) * 0x18)      # v5: one locked cancel row per entry move
     spin_new = align(can_new + len(ENTRY_LOCKS) * 0x28)      # v5: spin moves' own cancel lists
-    req_new = align(spin_new + spin_total * 0x28)            # variants: their own requirement lists
+    pre_new = align(spin_new + spin_total * 0x28)            # 12-09: prepended lists
+    req_new = align(pre_new + pre_total * 0x28)              # variants: their own requirement lists
     props_new = align(req_new + req_rows * 8)
     com_off = align(props_new + prop_rows * 0xC)
     img = bytearray(align(com_off + len(common)))
@@ -579,6 +696,8 @@ def build(td: Tkdata, code: str, variant=None, log=print):
         anim = lst[idx]
         ptr(m + 0x10, anim)
         struct.pack_into("<i", img, m + 0x68, layout(img, anim)["frames"])
+        if ms.move_name(i) in len_over:                         # 12-09 (31) a shorter move (its end comes earlier)
+            struct.pack_into("<i", img, m + 0x68, len_over[ms.move_name(i)])
         ref(m + 0x20, "cancel")
         for p, g in ((0x28, 0x30), (0x38, 0x40), (0x48, 0x50)):
             if struct.unpack_from("<i", img, m + g)[0] < 1:
@@ -715,6 +834,16 @@ def build(td: Tkdata, code: str, variant=None, log=print):
                 spin_delayed += 1
             at_spin += 0x28
         ptr(moves_new + i * 0xB0 + 0x20, start)
+    at_pre = pre_new
+    for i, rows in sorted(pre_moves.items()):
+        start = at_pre
+        for idx in rows:
+            src = tables["cancel"][0] + idx * 0x28
+            img[at_pre:at_pre + 0x28] = img[src:src + 0x28]
+            ptr(at_pre + 8, q(src + 8))
+            ptr(at_pre + 0x10, q(src + 0x10))
+            at_pre += 0x28
+        ptr(moves_new + i * 0xB0 + 0x20, start)
     put(0x150 + T["move"] * 16, moves_new)                   # reloc entry already exists for this field
     struct.pack_into("<Q", img, 0x150 + T["move"] * 16 + 8, n_moves + n_special)
 
@@ -795,7 +924,7 @@ def build_all(out_dir, codes, log=print):
             common_done = True
         log(f"{code} {meta['name']} id={meta['char_id']} size={meta['com_off'] // 1024}KB relocs={len(relocs)} "
             f"assault={meta['assault']} wallScrewLists={meta['wall_lists']} spinWallDelayed={meta['spin_delayed']}")
-    for code in VARIANTS:
+    for code in (VARIANTS if BOSSES else ()):
         if codes and VARIANTS[code]["base"] not in codes:
             continue
         detail = log if log is print else (lambda *a: None)     # the launcher counts one line per file

@@ -64,7 +64,7 @@ UINT WINAPI hkGetRawInputData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, UI
 DWORD WINAPI hkXInputGetState(DWORD user, XINPUT_STATE* st) {
     DWORD r = oXInputGetState ? oXInputGetState(user, st) : ERROR_DEVICE_NOT_CONNECTED;
     r = PadPoll(user, st, r);
-    if (r == ERROR_SUCCESS && st && InputBlocked()) memset(&st->Gamepad, 0, sizeof(st->Gamepad));
+    if (r == ERROR_SUCCESS && st && InputBlocked() && !VPadSlot(user)) memset(&st->Gamepad, 0, sizeof(st->Gamepad));
     return r;
 }
 

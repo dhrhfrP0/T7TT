@@ -73,9 +73,29 @@ int FrameFault(EXCEPTION_POINTERS* ep) {
 }
 void RunFrameCb() { __try { g_frameCb(); } __except (FrameFault(GetExceptionInformation())) {} }
 
+bool g_simReady = false;
+volatile LONG64 g_fnCalls = 0, g_fnFlag0 = 0, g_fnOtherThread = 0;   // 12-08b online test: who runs the frame function
 void __fastcall HkFrame(uint64_t flag, float dt) {
+    InterlockedIncrement64(&g_fnCalls);
+    if (!(flag & 0xFF)) InterlockedIncrement64(&g_fnFlag0);
+    if (GetCurrentThreadId() != g_gameThread) InterlockedIncrement64(&g_fnOtherThread);
+    ProbeMark(0xFE, flag & 0xFF);
     g_origFrame(flag, dt);
-    if (g_frameCb && (flag & 0xFF) && GetCurrentThreadId() == g_gameThread) RunFrameCb();
+    ProbeMark(0xFD, flag & 0xFF);
+    if (g_frameCb && !g_simReady && (flag & 0xFF) && GetCurrentThreadId() == g_gameThread) RunFrameCb();
+}
+
+// ---- 12-08 O3: in-frame hook. Online the game rolls back by restoring a ring slot at the start of the frame function
+// and running it again; the slot of a frame is saved at the END of the frame function. A callback after the frame
+// function writes after that save, so a rollback loses its writes. 0x1406DD990 = the frame's second (last) simulation
+// step (21400(1): both fighters), called once from the frame function before the save -> the tag logic runs right
+// after it, inside the frame: its writes are part of the saved slot, and a re-simulated frame runs it again.
+constexpr uintptr_t kSimStep2 = 0x1406DD990;
+using FnVoid = void(__fastcall*)();
+FnVoid g_origSim = nullptr;
+void __fastcall HkSim() {
+    g_origSim();
+    if (g_frameCb && GetCurrentThreadId() == g_gameThread) RunFrameCb();
 }
 
 bool CallGuarded(uintptr_t obj, uintptr_t fn, void* parms) {
@@ -139,6 +159,38 @@ bool InstallFrameHook(void (*cb)()) {
     return true;
 }
 bool FrameHookReady() { return g_origFrame != nullptr; }
+
+// push rdi / sub rsp,40h / mov [rsp+50h],rbx (11 bytes, position independent) + call rel32 (0x1406E68E0): the
+// trampoline replays the 11 bytes, makes the call absolute and goes on after it (+16)
+bool InstallSimHook() {
+    if (!g_origFrame) return false;
+    auto at = (uint8_t*)Va(kSimStep2);
+    static const uint8_t pro[12] = {0x40, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x89, 0x5C, 0x24, 0x50, 0xE8};
+    if (memcmp(at, pro, sizeof(pro)) != 0) return false;
+    int32_t rel = 0; memcpy(&rel, at + 12, 4);
+    uintptr_t callee = (uintptr_t)at + 16 + rel, cont = (uintptr_t)at + 16;
+    if (callee != Va(0x1406E68E0)) return false;
+    auto tr = (uint8_t*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tr) return false;
+    uint8_t* p = tr;
+    memcpy(p, at, 11); p += 11;
+    *p++ = 0x48; *p++ = 0xB8; memcpy(p, &callee, 8); p += 8;     // mov rax, callee
+    *p++ = 0xFF; *p++ = 0xD0;                                     // call rax
+    *p++ = 0xFF; *p++ = 0x25; memset(p, 0, 4); p += 4;            // jmp [rip] -> cont
+    memcpy(p, &cont, 8); p += 8;
+    g_origSim = (FnVoid)tr;
+    uint8_t jmp[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
+    void* target = (void*)HkSim; memcpy(jmp + 2, &target, 8);
+    DWORD old;
+    if (!VirtualProtect(at, 12, PAGE_EXECUTE_READWRITE, &old)) return false;
+    memcpy(at, jmp, 12);
+    VirtualProtect(at, 12, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, 12);
+    g_simReady = true;
+    return true;
+}
+bool SimHookReady() { return g_simReady; }
+void FrameStats(long long& calls, long long& flag0, long long& other) { calls = g_fnCalls; flag0 = g_fnFlag0; other = g_fnOtherThread; }
 
 bool HookReady() { return g_origPE != nullptr; }
 bool IsGameThread() { return GetCurrentThreadId() == g_gameThread; }
