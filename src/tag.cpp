@@ -94,6 +94,9 @@ struct Side {
     ULONGLONG fixUntil = 0;                // hold-on-the-tag-spot window (entry move)
     bool fixHeld = false;
     float runDir[2] = {0, 0};              // 12-09 run-in: unit vector from the tag spot toward the opponent
+    bool redLock = false;                  // 12-10 TTT2: hit by a tag combo - no red life while that combo lasts
+    int comboPct = 100;                    // 12-10 this side's hits after a tag combo / assault, while that combo lasts
+    bool quickRun = false;                 // 12-10 tag combo run-in: standing as soon as it reaches the tag spot
     float backDist = 0;                    // 12-09 run-in: put the incoming member this far behind the tag spot once its move starts
     int loads = -1;                        // CostumeLoads at the match setup
     bool entryPad = false;                 // the entry's button came from a controller
@@ -444,7 +447,19 @@ void DoTag(int side, uintptr_t player, TagKind kind) {
     // 11-23 (2): the main comes back where the partner is, i.e. near the opponent. Sending it back to where it stood at
     // the assault (one build) left it 2200-12000 units away: the opponent flies on during the assault, Tekken 7 has no
     // run-in, and writing the position across a forced move made a second jump of 1900-4200 units (user's play log).
-    if (kind == TagKind::Assault || kind == TagKind::Return || kind == TagKind::Combo) DollBegin(side, s.active, -1);
+    uintptr_t outMoves = 0; Rd(out.moveset + Mi::Table + Mi::T_Move * 16, outMoves);
+    auto moveAt = [&](int i) { return i >= 0 && outMoves ? outMoves + (uintptr_t)i * Mi::MoveStride : (uintptr_t)0; };
+    uintptr_t runOff = g_cfg.rawExitTurn ? moveAt(FindMoveByName(out.moveset, "sRUN__01F")) : 0;
+    if (kind == TagKind::Combo && g_cfg.rawEntryMove[0] && runOff) {
+        // 12-10 TTT2 tag combo (Maximilian 1:40, 12 fps): the main's launcher follows through, ~0.3 s after the launch the
+        // main is running back off screen while the partner runs past it from the same side into the juggle
+        if (DollBegin(side, s.active, g_cfg.comboExitFrames, 0, 0)) DollThenRun(runOff, 24);
+    } else if (kind == TagKind::Down && g_cfg.rawEntryMove[0] && runOff) {
+        // 12-10 TTT2 tag from the floor (official tutorial #1 16:55): "she gets up off the ground, runs out, and the next
+        // character runs in" - the leaving member stands up (face-up get-up), turns and runs off
+        int gi = FindMoveByName(out.moveset, "dwup_hei_xU");
+        if (gi >= 0 && DollBegin(side, s.active, g_cfg.downExitFrames, 0, moveAt(gi))) DollThenRun(runOff, 24);
+    } else if (kind == TagKind::Assault || kind == TagKind::Return || kind == TagKind::Combo) DollBegin(side, s.active, -1);
     else if (kind == TagKind::Neutral || kind == TagKind::Raw) {   // TTT2 raw tag: the outgoing one backs out
         int ri = !g_cfg.rawExitMove[0] ? -1 : g_cfg.rawExitMove[0] == '*' ? FindMoveBySuffix(out.moveset, g_cfg.rawExitMove + 1)
                                                               : FindMoveByName(out.moveset, g_cfg.rawExitMove);   // "*_rp00" = any character's
@@ -477,11 +492,16 @@ void DoTag(int side, uintptr_t player, TagKind kind) {
         int jm = FindMoveByName(in.moveset, "Co_ChgInJmpBalS");
         target = jm >= 0 ? (uint32_t)jm : (in.entryRaw >= 0 ? (uint32_t)in.entryRaw : 0x8001);
     }
-    s.backDist = 0; s.runDir[0] = s.runDir[1] = 0;
-    if ((kind == TagKind::Raw || kind == TagKind::Neutral) && g_cfg.rawEntryMove[0]) {
+    s.backDist = 0; s.runDir[0] = s.runDir[1] = 0; s.quickRun = false;
+    bool runIn = (kind == TagKind::Raw || kind == TagKind::Neutral || kind == TagKind::Down || kind == TagKind::Combo) && g_cfg.rawEntryMove[0];
+    if (runIn) {
         int m = FindMoveByName(in.moveset, g_cfg.rawEntryMove);
-        if (m >= 0) { target = (uint32_t)m; s.backDist = (float)g_cfg.rawEntryBack; }
-        else Log("tag: run-in move %s not found", g_cfg.rawEntryMove);
+        if (m >= 0) {
+            target = (uint32_t)m;
+            s.backDist = (float)(kind == TagKind::Combo ? g_cfg.comboEntryBack : g_cfg.rawEntryBack);
+            s.quickRun = kind == TagKind::Combo;           // in the juggle: control as soon as the partner is on the spot
+            if (s.backDist == 0) s.backDist = 0.01f;       // still measure the run line
+        } else { runIn = false; Log("tag: run-in move %s not found", g_cfg.rawEntryMove); }
     }
     ForceMove(player, in.moveset, target);
     s.active ^= 1;
@@ -498,7 +518,10 @@ void DoTag(int side, uintptr_t player, TagKind kind) {
     if (kind == TagKind::Throw || kind == TagKind::Combo) {   // TTT2: tag throws and tag combos remove the red life
         Side& o = g_side[1 - side];
         if (o.tag) { o.m[o.active].red = 0; o.m[o.active].recovered = 0; }
+        if (kind == TagKind::Combo) o.redLock = true;
     }
+    if (kind == TagKind::Combo) s.comboPct = (std::max)(s.comboPct, g_cfg.tagComboPct);
+    else if (kind == TagKind::Assault) s.comboPct = (std::max)(s.comboPct, g_cfg.assaultPct);
     if (kind == TagKind::Assault) BattleSound(side, g_cfg.assaultSound);
     else if (kind == TagKind::Return) BattleSound(side, g_cfg.returnSound);
     if (kind == TagKind::Return) {
@@ -507,7 +530,7 @@ void DoTag(int side, uintptr_t player, TagKind kind) {
         Log("pos: P%d return swap at %.0f %.0f, opponent %.0f %.0f, distance %.0f", side + 1, me[0], me[2], op[0], op[2],
             sqrtf((me[0] - op[0]) * (me[0] - op[0]) + (me[2] - op[2]) * (me[2] - op[2])));
     }
-    s.posUntil = t + (target != 0x8001 && g_cfg.rawEntryMove[0] && (kind == TagKind::Raw || kind == TagKind::Neutral) ? 1600 : 450); s.posNext = 0;
+    s.posUntil = t + (runIn ? 1600 : 450); s.posNext = 0;
     // teleport fix for the tag combo / raw tag only: the assault partner must chase the screwed opponent (11-22 test:
     // undoing the screw move's 977-unit jump left the partner far behind)
     Rd(player + 0xF4, s.tagPos); s.tagFrom = CurMoveName(player);   // +0xF4 = where the fighter really is
@@ -665,6 +688,7 @@ void SetupMatch(int side, uintptr_t player, uintptr_t cur) {
 }
 
 void HealthTick(int side, Side& s, uintptr_t player, double dt) {
+    if (s.redLock && !InCombo(player)) s.redLock = false;     // the tag combo is over
     HpState h;
     if (!s.hpOk) return;
     if (!ReadHp(player, h)) { Log("tag: P%d health unreadable, health swap disabled", side + 1); s.hpOk = false; return; }
@@ -673,7 +697,11 @@ void HealthTick(int side, Side& s, uintptr_t player, double dt) {
         if (h.pct == 100) { HealTeam(s, h); Log("tag: P%d health back to full (new round or refill), team healed", side + 1); }
         else act.history.push_back(h);
     } else if (h.pct < s.lastPct) {
-        act.red = (std::min)((double)(100 - h.pct), act.red + (s.lastPct - h.pct) * g_cfg.redPercent / 100.0);
+        // 12-10 TTT2 (official tutorial #4 / Maximilian 2:00: "removes a very large portion of red health"; Tyler2k: "the
+        // opponent's red life is destroyed for as long as the combo is valid"): no red life from a tag combo's hits
+        if (s.redLock && InCombo(player)) {}
+        else act.red = (std::min)((double)(100 - h.pct), act.red + (s.lastPct - h.pct) * g_cfg.redPercent / 100.0);
+        if (g_cfg.damageLog) Log("red: P%d health %d%% -> %d%%, red share now %.1f%%%s", side + 1, s.lastPct, h.pct, act.red, s.redLock ? " (locked: tag combo)" : "");
         if (act.history.empty() || act.history.back().enc != h.enc) act.history.push_back(h);
     }
     act.hp = h;
@@ -891,6 +919,7 @@ void SideTick(int side, double dt) {
         }
     }
     HealthTick(side, s, player, dt);
+    if (s.comboPct != 100 && !InCombo(opp)) s.comboPct = 100;      // the tag combo is over
 
     // TTT2 raw tag (Avoiding The Puddle "Raw Tag Safety", DevicJin): the incoming character cannot guard or move for a
     // long time, but a button move (attack, parry) can cut the entry earlier. P1 keyboard: from RawTagButtonFrames on,
@@ -901,7 +930,13 @@ void SideTick(int side, double dt) {
     std::string en = CurMoveName(player);
     int cutFrom = -1, lockEnd = 0;
     if (en == "T7Tag_EntryRaw") { cutFrom = g_cfg.rawTagButtonFrames; lockEnd = g_cfg.rawTagFrames; }
-    else if (g_cfg.rawEntryMove[0] && en == g_cfg.rawEntryMove) { cutFrom = 43; lockEnd = 45; }   // 12-09 run-in: a button pressed on the way comes out on arrival
+    else if (g_cfg.rawEntryMove[0] && en == g_cfg.rawEntryMove) {
+        if (!s.quickRun) { cutFrom = 43; lockEnd = 45; }   // 12-09 run-in: a button pressed on the way comes out on arrival
+        else if (s.fixHeld) {                             // 12-10 tag combo: on the spot = free (a held button comes out now)
+            cutFrom = 0; lockEnd = 999;
+            if (!s.entryCut) { ForceMove(player, cur, 0x8001); s.quickRun = false; Log("tag: P%d tag combo partner on the spot: free", side + 1); }
+        } else { cutFrom = 999; lockEnd = 999; }
+    }
     else if (en == "T7Tag_Entry") { cutFrom = 12; lockEnd = g_cfg.comboTagFrames; }
     else if (en == "T7Tag_Assault") { cutFrom = 17; lockEnd = 18; }   // 12-05: the dash keeps its length (it must reach the opponent)
     // 12-05 (O2, online): with TagInput=Game the press is read from the game's own input of that fighter, so both
@@ -1416,6 +1451,80 @@ void OnlineRules(bool on) {
     }
 }
 
+// 12-10 1-vs-2 balance. TTT2 (community numbers, no official table): tag vs tag 180 health each, 1 vs 2 = solo 220,
+// each tag member 160. Tekken 7's bar stays (175 for all); the damage a hit deals is scaled instead: a solo hit by a
+// tag team takes 82 % (220/180), a tag member hit by a solo 112 % (160/180). Same teams on both sides: unchanged.
+// Where: the hit phase sums the hit records' damage (+0x54) into the health change right after 0x70C670(defender,
+// record) copied it to the defender (measured 12-09), so the record is scaled on the way in.
+namespace {
+using FnDmg = void(__fastcall*)(uintptr_t def, uintptr_t rec);
+FnDmg g_origDmg = nullptr;
+int DamagePct(uintptr_t def) {
+    if (g_cfg.mode != Mode::Tag || GameIsOnline()) return 100;
+    int d = def == GamePlayer(0) ? 0 : def == GamePlayer(1) ? 1 : -1;
+    if (d < 0 || !g_side[0].seen || !g_side[1].seen) return 100;
+    int team = g_side[d].tag == g_side[1 - d].tag ? 100 : g_side[d].tag ? g_cfg.tagTakenPct : g_cfg.soloTakenPct;
+    return (team * g_side[1 - d].comboPct + 50) / 100;
+}
+void __fastcall HkDmg(uintptr_t def, uintptr_t rec) {
+    int pct = DamagePct(def);
+    int dmg = *(int*)(rec + 0x54);
+    if (g_cfg.damageLog && dmg > 0) {
+        int d = def == GamePlayer(0) ? 0 : 1;
+        Log("dmg: P%d takes %d (game %d, x%d%%, combo x%d%%) by %s", d + 1, pct == 100 ? dmg : (std::max)(1, (dmg * pct + 50) / 100), dmg, pct,
+            g_side[1 - d].comboPct, CurMoveName(GamePlayer(1 - d)).c_str());
+    }
+    if (pct != 100 && dmg > 0) {
+        int n = (dmg * pct + 50) / 100; if (n < 1) n = 1;
+        *(int*)(rec + 0x54) = n;
+        static int told = 0;
+        if (told++ < 6) Log("balance: P%d takes %d%%: %d -> %d", def == GamePlayer(0) ? 1 : 2, pct, dmg, n);
+    }
+    g_origDmg(def, rec);
+}
+// 12-10 camera (TTT2: the camera does not move on a tag - Raw Tag Safety 0:15, official tutorial #1 16:55 - the
+// incoming member runs in from off screen). Tekken 7 frames both fighters, so the run-in ~4000 units behind widened
+// the view for ~0.4 s (measured: camera manager location moved ~90 and back). While the camera is computed (UE
+// APlayerCameraManager::UpdateCamera 0x16C2C40, found from the write to its POV) a running-in fighter stands on its tag
+// spot; its real position comes back right after. Only the picture changes, nothing of the fight.
+using FnCam = void(__fastcall*)(uintptr_t self, float dt);
+FnCam g_origCam = nullptr;
+void __fastcall HkCam(uintptr_t self, float dt) {
+    struct Saved { uintptr_t p; float v[4][3]; };
+    Saved sv[2]; int n = 0;
+    if (g_cfg.cameraHold && g_cfg.rawEntryMove[0] && !GameIsOnline())
+        for (int side = 0; side < 2; ++side) {
+            Side& s = g_side[side];
+            if (!s.tag || (s.runDir[0] == 0 && s.runDir[1] == 0)) continue;
+            uintptr_t p = GamePlayer(side);
+            if (!p || CurMoveName(p) != g_cfg.rawEntryMove) continue;
+            Saved& k = sv[n++]; k.p = p;
+            const uintptr_t offs[4] = {0xE0, 0xF4, 0x160, 0x1A0};
+            for (int i = 0; i < 4; ++i) {
+                memcpy(k.v[i], (void*)(p + offs[i]), 12);
+                *(float*)(p + offs[i]) = s.tagPos[0]; *(float*)(p + offs[i] + 8) = s.tagPos[2];
+            }
+        }
+    g_origCam(self, dt);
+    for (int j = 0; j < n; ++j) {
+        const uintptr_t offs[4] = {0xE0, 0xF4, 0x160, 0x1A0};
+        for (int i = 0; i < 4; ++i) memcpy((void*)(sv[j].p + offs[i]), sv[j].v[i], 12);
+    }
+}
+void BalanceHook() {
+    static bool tried = false;
+    if (tried) return;
+    tried = true;
+    static const uint8_t pro[] = {0x48, 0x83, 0xEC, 0x28, 0x44, 0x8B, 0x42, 0x54, 0x4C, 0x8B, 0xC9, 0x45, 0x85, 0xC0};
+    g_origDmg = (FnDmg)GameDetour(GameBase() + 0x70C670, pro, sizeof pro, (void*)&HkDmg);
+    static const uint8_t camPro[] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x8B, 0x01, 0x48, 0x8B, 0xD9};
+    g_origCam = (FnCam)GameDetour(GameBase() + 0x16C2C40, camPro, sizeof camPro, (void*)&HkCam);
+    Log("camera: hold hook %s", g_origCam ? "installed" : "NOT installed");
+    Log("balance: damage hook %s (solo takes %d%%, tag member %d%% when tag team vs solo)", g_origDmg ? "installed" : "NOT installed",
+        g_cfg.soloTakenPct, g_cfg.tagTakenPct);
+}
+}  // namespace
+
 void TagFrame() {
     if (g_cfg.mode != Mode::Tag) return;
     bool online = GameIsOnline();
@@ -1434,11 +1543,22 @@ void TagFrame() {
         return;
     }
     if (!(online || Fighting())) { if (DollActive()) DollEnd(); g_gfHave = false; return; }
+    BalanceHook();
     double dt = GameClock();                      // 12-05: game frames (and rollback restore), not the wall clock
     FightTick(dt);
     SaveSnap();
     if (online) { SyncLog(); OnlineStats(false); }
     RecorderFrame(g_side[0].active, g_side[0].assault, DollActive());
+}
+
+// research (slotlab op move:<side>:<name>): put a fighter into a move now, e.g. lying on the floor for the floor tag
+bool TagDebugMove(int side, const char* name) {
+    uintptr_t p = GamePlayer(side), ms = 0;
+    if (!p || !Rd(p + Off::Motbin, ms) || !ms) return false;
+    int i = FindMoveByName(ms, name);
+    if (i < 0) return false;
+    ForceMove(p, ms, (uint32_t)i);
+    return true;
 }
 
 void TagOverlaySnapshot(OverlaySide out[2]) {

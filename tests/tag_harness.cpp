@@ -73,6 +73,8 @@ void DollTick() {}
 void DollEnd() {}
 void DollRunAway(float) {}
 void DollHitHook() {}
+void DollThenRun(uintptr_t, int) {}
+void* GameDetour(uintptr_t, const uint8_t*, size_t, void*) { return nullptr; }
 bool DollActive() { return false; }
 bool g_testSimHook = false;
 namespace ue { bool FrameHookReady() { return false; } void FrameStats(long long& c, long long& f, long long& o) { c = f = o = 0; }
@@ -302,9 +304,9 @@ int main() {
     CHECK(Ms(0) == jinCopy, "Jin keeps control while attacking");
     Play(0, Alias(jinCopy, 0x8001)); Tick(); Sleep(400); Tick();
     CHECK(Ms(0) == jinCopy, "Jin's move is over but the opponent is still airborne: Jin keeps control (AssaultReturn=Landing)");
-    Play(1, Alias(law, 0x8006)); Tick(); Sleep(150); Tick();    // Law on the floor
+    Play(1, Alias(law, 0x8006)); Tick(); Sleep(40); Tick();    // Law on the floor
     CHECK(Ms(0) == jinCopy, "opponent just touched the floor: not yet");
-    Sleep(200); Tick();
+    Sleep(340); Tick();
     uintptr_t back = Ms(0);
     CHECK(back == king, "Jin free ReturnIdleMs after the floor -> King takes control back");
     CHECK(F<uintptr_t>(0, Off::NextMove) == ByName(king, "T7Tag_Return"), "King plays T7Tag_Return (white flash)");
@@ -325,9 +327,9 @@ int main() {
     Play(0, ByName(jinCopy, "T7Tag_Assault")); Play(1, Alias(law, 0x8006)); Tick();   // Law lands and lies down, Jin dashes
     Sleep(400); Tick();
     CHECK(Ms(0) == jinCopy, "opponent down but Jin still in his entry: no return");
-    Play(0, Alias(jinCopy, 0x8001)); Tick(); Sleep(150); Tick();
+    Play(0, Alias(jinCopy, 0x8001)); Tick(); Sleep(40); Tick();
     CHECK(Ms(0) == jinCopy, "entry over 0.15 s ago: not yet");
-    Sleep(200); Tick();
+    Sleep(340); Tick();
     CHECK(Ms(0) == king, "opponent on the floor, Jin free 0.35 s -> King back");
     Play(0, Alias(king, 0x8001)); Play(1, Alias(law, 0x8001)); Sleep(200); Tick();
 

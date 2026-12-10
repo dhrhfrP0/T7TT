@@ -16,12 +16,15 @@ volatile LONG g_bpHits = 0;
 volatile LONG g_bpGen = 0;                 // 12-09: a new arm starts the report from 0 again
 uintptr_t g_bpRip[64], g_bpStack[64][12];
 uintptr_t g_bpSkip[8]; int g_bpSkipN = 0;     // 12-09: rips (exe offsets) not worth a sample (per-frame resets)
+int g_bpRw = 1;                            // 12-10: 1 = writes, 3 = reads and writes ("r:slot:off"); samples are unique rips
 
 LONG CALLBACK BpHandler(EXCEPTION_POINTERS* ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !g_bpAddr) return EXCEPTION_CONTINUE_SEARCH;
     if (!(ep->ContextRecord->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
     for (int i = 0; i < g_bpSkipN; ++i)
         if ((uintptr_t)ep->ContextRecord->Rip - GameBase() == g_bpSkip[i]) { ep->ContextRecord->Dr6 = 0; return EXCEPTION_CONTINUE_EXECUTION; }
+    for (LONG i = 0, m = g_bpHits < 64 ? g_bpHits : 64; i < m; ++i)
+        if (g_bpRip[i] == (uintptr_t)ep->ContextRecord->Rip) { ep->ContextRecord->Dr6 = 0; return EXCEPTION_CONTINUE_EXECUTION; }
     LONG n = InterlockedIncrement(&g_bpHits) - 1;
     if (n < 64) {
         g_bpRip[n] = (uintptr_t)ep->ContextRecord->Rip;
@@ -62,7 +65,7 @@ void ArmAllThreadsFrom(uintptr_t addr) {
         CONTEXT c{}; c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
         if (GetThreadContext(t, &c)) {
             c.Dr0 = addr;
-            c.Dr7 = (c.Dr7 & ~0xF0003ull) | 1 | (1ull << 16) | (3ull << 18);   // L0, write, 4 bytes
+            c.Dr7 = (c.Dr7 & ~0xF0003ull) | 1 | ((uint64_t)g_bpRw << 16) | (3ull << 18);   // L0, write (or read/write), 4 bytes
             if (SetThreadContext(t, &c)) ++armed;
         }
         ResumeThread(t); CloseHandle(t);
@@ -116,6 +119,11 @@ void Apply() {
             ModelSpawnDouble((int)Num(f[1]), f.size() >= 3 ? (int)Num(f[2]) : -1);
         } else if (f.size() >= 2 && f[0] == "doll") {      // doll:<frames>  P1's main leaves a doll now (doll.cpp)
             DollBegin(0, 0, (int)Num(f[1]));
+        } else if (f.size() >= 3 && f[0] == "move") {      // move:<side>:<move name>  (research)
+            bool TagDebugMove(int side, const char* name);
+            Log("slotlab: P%d -> %s %s", (int)Num(f[1]) + 1, f[2].c_str(), TagDebugMove((int)Num(f[1]), f[2].c_str()) ? "ok" : "not found");
+        } else if (f.size() >= 2 && f[0] == "objs") {      // objs:<text>  (research: list live UE objects)
+            ue::DumpObjects(f[1].c_str(), 60);
         } else if (f[0] == "dollstop") {
             DollEnd();
         } else Log("slotlab: unknown op %s", op.c_str());
@@ -157,7 +165,10 @@ void SlotLabTick() {
     if (f12 && !was && !g_cfg.slotBp.empty()) {             // "slot:off", or "@hexaddr" (any address, research)
         if (g_cfg.slotBp[0] == '@') ArmAllThreads((uintptr_t)Num(g_cfg.slotBp.substr(1)));
         else {
-            std::vector<std::string> f = Split(g_cfg.slotBp, ':');
+            std::string spec = g_cfg.slotBp;
+            g_bpRw = 1;
+            if (spec.size() > 2 && spec[0] == 'r' && spec[1] == ':') { g_bpRw = 3; spec = spec.substr(2); }
+            std::vector<std::string> f = Split(spec, ':');
             g_bpSkipN = 0;
             if (f.size() == 3) for (auto& k : Split(f[2], ',')) if (g_bpSkipN < 8) g_bpSkip[g_bpSkipN++] = (uintptr_t)Num(k);
             uintptr_t p = f.size() >= 2 ? GamePlayer((int)Num(f[0])) : 0;

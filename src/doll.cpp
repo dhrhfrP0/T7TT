@@ -41,6 +41,7 @@ volatile uintptr_t g_slot2 = 0;           // table slot 2: the doll actor's play
 uintptr_t g_spare = 0;
 int g_side = -1, g_member = -1, g_left = 0, g_frame = 0;
 bool g_hold = false;
+uintptr_t g_thenMove = 0; int g_thenFrames = 0;   // 12-10: after this move, turn and run off in g_thenMove (TTT2 exits)
 float g_vel[2] = {0, 0}, g_runPos[2] = {0, 0}, g_runAngle = 0;   // 12-09 run-away: per frame step, position, facing
 bool g_run = false;
 int g_holdAfter = 0;                       // frames of the move left before the doll switches to standing                       // assault: after its move the doll stands (idle move, looped) until DollEnd
@@ -207,6 +208,8 @@ void* DetourHere(uintptr_t at, const uint8_t* expect, size_t n, void* to) {
 }
 }  // namespace
 
+void* GameDetour(uintptr_t at, const uint8_t* expect, size_t n, void* to) { return DetourHere(at, expect, n, to); }
+
 void DollHitHook() {
     static bool tried = false;
     if (tried || !g_cfg.dollHits) return;
@@ -222,7 +225,7 @@ bool DollActive() { return g_left > 0; }
 void DollEnd() {
     if (g_side < 0) return;
     int side = g_side, member = g_member;
-    g_left = 0; g_side = -1; g_member = -1; g_hold = false; g_idleMove = 0; g_vel[0] = g_vel[1] = 0; g_run = false;
+    g_left = 0; g_side = -1; g_member = -1; g_hold = false; g_idleMove = 0; g_thenMove = 0; g_vel[0] = g_vel[1] = 0; g_run = false;
     Restore();
     ModelDoll(side, member, false);
 }
@@ -308,6 +311,8 @@ bool DollBegin(int side, int member, int frames, uintptr_t idleMove, uintptr_t s
 // the copy back toward the opponent every frame (measured: +0x100 flipped, back on the next frame), so after it the
 // facing (+0x100, radians; matrices +0x130 / +0x170: row 0 = (cos, 0, -sin), row 2 = (sin, 0, cos), translation in
 // row 3) and the position are written again: facing + pi, moving `speed` units per frame along it.
+void DollThenRun(uintptr_t move, int frames) { if (g_left > 0 && move) { g_thenMove = move; g_thenFrames = frames; } }
+
 void DollRunAway(float speed) {
     if (g_left <= 0 || g_side < 0) return;
     uintptr_t h = Va(kHidden);
@@ -367,5 +372,18 @@ void DollTick() {
     }
     ++g_frame;
     if (g_hold && g_frame > 60 * 12) { Log("doll: P%d held too long, ended", g_side + 1); DollEnd(); return; }
-    if (!g_hold && --g_left <= 0) { Log("doll: P%d done after %d frames", g_side + 1, g_frame); DollEnd(); }
+    if (!g_hold && --g_left <= 0) {
+        if (g_thenMove) {                         // 12-10 TTT2: the leaving member finishes (launcher / getting up), then runs off
+            uintptr_t m = g_thenMove; g_thenMove = 0;
+            for (uintptr_t q : {hidden, slot2}) {
+                *(uintptr_t*)(q + 0x218) = m; *(uintptr_t*)(q + Off::CurMove) = m;
+                for (uintptr_t o : {0x1D4, 0x1D8, 0x1DC, 0x1E0, 0x1E4, 0x1E8, 0x1F0, 0x1F4}) *(int*)(q + o) = 0;
+                for (uintptr_t o : {0x1F8, 0x1FC, 0x200}) *(float*)(q + o) = 0.0f;
+            }
+            g_left = g_thenFrames;
+            DollRunAway(0);
+            return;
+        }
+        Log("doll: P%d done after %d frames", g_side + 1, g_frame); DollEnd();
+    }
 }

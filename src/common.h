@@ -45,6 +45,11 @@ struct Config {
     bool stepProbe = false;      // [Debug] StepProbe: count calls of game step functions (O2, probe.cpp)
     bool doll = true;            // (11-23) the outgoing member stays on screen and finishes its move (look only)
     int dollMinFrames = 10, dollMaxFrames = 90;
+    int soloTakenPct = 82, tagTakenPct = 112;
+    int tagComboPct = 140, assaultPct = 180;   // 12-10 damage of the hits after a tag combo / an assault, until the combo ends
+    bool damageLog = false;                 // [Debug] DamageLog=1: every damage record in the log
+    bool cameraHold = true;                 // 12-10 the camera ignores a member running in (TTT2: camera stays)
+    int comboEntryBack = -1200, comboExitFrames = 10, downExitFrames = 20;   // 12-10 TTT2 tag combo / floor tag run-in & exit   // 1-vs-2 balance (TTT2), damage taken in %, only tag team vs solo
     bool dollHits = false, dollHitsAny = false, rawExitTurn = true;       // 12-09 research: the doll's attack hits for real (second pass of the game's hit phase)
     // 12-09 TTT2 raw / neutral tag (user: "the partner just appears, no delay = as strong as an assault"): the outgoing
     // member turns and runs off (doll), the incoming one runs in from behind with the game's own change-in run
@@ -164,7 +169,7 @@ void TagOverlaySnapshot(OverlaySide out[2]);
 // model swap (model.cpp / engine.cpp)
 namespace ue { bool InstallHook(); bool InstallFrameHook(void (*cb)()); bool FrameHookReady();
                void FrameStats(long long& calls, long long& flag0, long long& other);
-               bool InstallSimHook(); bool SimHookReady(); }
+               bool InstallSimHook(); bool SimHookReady(); void DumpObjects(const char* sub, int max); }
 void NetInstall();                   // [Online] Test / Tag (net.cpp)
 void NetTick();
 bool NetTagReady();                  // online, both players have the same T7TT + data and want the tag (12-08)
@@ -189,7 +194,9 @@ void ModelSpawnDouble(int side, int playerNumber = -1);   // research: a look-on
 extern uintptr_t g_doubleActor;
 bool ModelDoll(int side, int member, bool show);   // the look-only second actor of that side, dressed as that member
 bool DollBegin(int side, int member, int frames, uintptr_t idleMove = 0, uintptr_t startMove = 0);
-void DollHitHook();   // 12-09 doll.cpp: research switch [Tag] DollHits=1
+void DollHitHook();
+void DollThenRun(uintptr_t move, int frames);   // after the doll's move: turn and run off in `move` for `frames`
+void* GameDetour(uintptr_t at, const uint8_t* expect, size_t n, void* to);   // doll.cpp: jump at `at` to `to`, returns the original (or null)   // 12-09 doll.cpp: research switch [Tag] DollHits=1
 void DollRunAway(float speed);   // 12-09 doll.cpp: the doll turns its back to the opponent and runs off (units per frame)  // doll.cpp: the outgoing member keeps playing its move (-1 = rest of it); idleMove: then stands until DollEnd
 uintptr_t DollSource();                            // the running doll's player copy (0 if none)
 int DollSide();

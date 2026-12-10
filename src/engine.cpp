@@ -309,6 +309,20 @@ bool Call(uintptr_t obj, uintptr_t fn, void* parms) {
     if (!obj || !fn || !g_origPE || !IsGameThread()) return false;
     return CallGuarded(obj, fn, parms);
 }
+// research (slotlab op objs:<text>): live objects whose class or name contains the text
+void DumpObjects(const char* sub, int max) {
+    int n = NumObjects(), shown = 0;
+    for (int i = 0; i < n && shown < max; ++i) {
+        uintptr_t o = ObjectAt(i);
+        if (!o) continue;
+        std::string c = ClassName(o), nm = Name(o);
+        if (c.find(sub) == std::string::npos && nm.find(sub) == std::string::npos) continue;
+        if (nm.find("Default__") == 0) continue;
+        Log("objs: #%d %p %s %s (outer %s)", i, (void*)o, c.c_str(), nm.c_str(), Name(Outer(o)).c_str());
+        ++shown;
+    }
+    Log("objs: %d shown for '%s'", shown, sub);
+}
 }  // namespace ue
 
 void PeTraceStart(int ms) { g_peTraceUntil = GetTickCount64() + ms; }

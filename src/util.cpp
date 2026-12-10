@@ -128,6 +128,15 @@ void ConfigLoad(HMODULE self) {
     g_cfg.rawExitFrames = ReadInt(ini, L"Tag", L"RawExitFrames", 24);
     g_cfg.rawExitSpeed = ReadInt(ini, L"Tag", L"RawExitSpeed", 0);
     g_cfg.dollMinFrames = (std::max)(0, (std::min)(300, ReadInt(ini, L"Tag", L"DollMinFrames", 10)));
+    g_cfg.comboEntryBack = ReadInt(ini, L"Tag", L"ComboEntryBack", -1200);
+    g_cfg.comboExitFrames = ReadInt(ini, L"Tag", L"ComboExitFrames", 10);
+    g_cfg.downExitFrames = ReadInt(ini, L"Tag", L"DownExitFrames", 20);
+    g_cfg.cameraHold = ReadInt(ini, L"Tag", L"CameraHold", 1) != 0;
+    g_cfg.soloTakenPct = ReadInt(ini, L"Tag", L"SoloDamageTaken", 82);   // 12-10 TTT2 1-vs-2: solo 220 vs 180, tag member 160
+    g_cfg.tagTakenPct = ReadInt(ini, L"Tag", L"TagDamageTaken", 112);
+    g_cfg.tagComboPct = ReadInt(ini, L"Tag", L"TagComboDamage", 140);
+    g_cfg.assaultPct = ReadInt(ini, L"Tag", L"AssaultDamage", 180);
+    g_cfg.damageLog = ReadInt(ini, L"Debug", L"DamageLog", 0) != 0;
     g_cfg.dollHits = ReadInt(ini, L"Tag", L"DollHits", 1) != 0;   // 12-09: the doll's attack hits (TTT2 overlap), offline
     g_cfg.dollHitsAny = ReadInt(ini, L"Tag", L"DollHitsAny", 0) != 0;   // research: also vs a standing opponent
     g_cfg.rawExitTurn = ReadInt(ini, L"Tag", L"RawExitTurn", 1) != 0;

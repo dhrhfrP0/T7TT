@@ -10,7 +10,7 @@ import zipfile
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-VERSION = "0.3"
+VERSION = "0.4"
 FROZEN = getattr(sys, "frozen", False)
 HERE = os.path.dirname(os.path.abspath(sys.executable if FROZEN else __file__))
 BUNDLE = getattr(sys, "_MEIPASS", HERE)
